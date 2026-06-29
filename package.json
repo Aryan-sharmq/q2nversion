@@ -1,0 +1,1209 @@
+import React, { useState, useRef, useEffect, useLayoutEffect } from "react";
+import { createClient } from "@supabase/supabase-js";
+
+/* ─────────────────────────────────────────────────────────
+   QUILL v7 — agentic notes.
+   New tabs: Ask (query your whole desk) · Ledger (filterable
+   archive of every stamp). New systems: Pipelines (a note can
+   trigger another when it finishes), undo-delete, desk
+   export/import as JSON, a ? shortcuts sheet, per-agent length.
+   Carries v6's live scheduler, autopilot, chaining, ⌘K palette,
+   themes, toasts. Real LLM brain underneath.
+   ───────────────────────────────────────────────────────── */
+
+const THEMES = {
+  daylight: {
+    label: "Daylight", paper: "#ECEDE8", lib: "#E5E7E0", sheet: "#FAFAF7",
+    ink: "#191B1F", inkSoft: "#535860", inkFaint: "#9CA2A7", rule: "#D9DBD4",
+    rail: "#181D23", railRaise: "#222A32", railStub: "#2A333C", railField: "#10141A",
+    railLine: "#2B333C", railText: "#C6CCD3", railMuted: "#79828B",
+    amber: "#E2A33D", red: "#E5736B", green: "#5FAE84", night: "#11151A", thumb: "#cfd1ca", railThumb: "#323a43",
+  },
+  desk: {
+    label: "Desk Lamp", paper: "#E8E0D2", lib: "#E2D9C8", sheet: "#FBF6EC",
+    ink: "#2B2218", inkSoft: "#6B5C46", inkFaint: "#A89A82", rule: "#DCD0BC",
+    rail: "#241C12", railRaise: "#322820", railStub: "#3A2F24", railField: "#1A140C",
+    railLine: "#3A2F22", railText: "#DAD0BE", railMuted: "#8C7C64",
+    amber: "#D69A3A", red: "#D9695F", green: "#6BA877", night: "#1A130A", thumb: "#cdbfa6", railThumb: "#463a2a",
+  },
+  midnight: {
+    label: "Midnight", paper: "#14171C", lib: "#181C22", sheet: "#1B2027",
+    ink: "#E7E9EC", inkSoft: "#9BA3AD", inkFaint: "#5C6670", rule: "#2A313A",
+    rail: "#0E1116", railRaise: "#1A2027", railStub: "#232C35", railField: "#0A0D11",
+    railLine: "#232A33", railText: "#C6CCD3", railMuted: "#79828B",
+    amber: "#E2A33D", red: "#E5736B", green: "#5FAE84", night: "#0A0D11", thumb: "#2c333c", railThumb: "#2c333c",
+  },
+};
+const ACCENTS = {
+  cobalt: { label: "Cobalt", hex: "#5A78F5" },
+  ice:    { label: "Ice",    hex: "#3FA7E0" },
+  teal:   { label: "Teal",   hex: "#28B5A6" },
+  sage:   { label: "Sage",   hex: "#5FAE84" },
+  violet: { label: "Violet", hex: "#9A7BF2" },
+};
+const buildC = (themeId, accentId) => ({ ...(THEMES[themeId] || THEMES.daylight), cobalt: (ACCENTS[accentId] || ACCENTS.cobalt).hex });
+const SERIFS = {
+  iowan:    { label: "Iowan", stack: "'Iowan Old Style', 'Palatino Linotype', Palatino, Georgia, serif" },
+  georgia:  { label: "Georgia", stack: "Georgia, 'Times New Roman', serif" },
+  garamond: { label: "Garamond", stack: "'Hoefler Text', Garamond, 'EB Garamond', Georgia, serif" },
+  charter:  { label: "Charter", stack: "Charter, 'Bitstream Charter', Georgia, serif" },
+};
+const MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
+const SANS = "Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+
+const SCHED_MS = { hourly: 3600e3, daily: 86400e3, weekly: 604800e3 };
+const SPEEDS = {
+  real: { label: "Real time", mult: 1, hint: "an hour is an hour" },
+  fast: { label: "Fast", mult: 60, hint: "1 hour ≈ 1 minute" },
+  demo: { label: "Demo", mult: 8640, hint: "1 day ≈ 10 seconds" },
+};
+const LEN = { short: 400, medium: 1100, long: 2200 };
+const effMs = (schedule, speedId) => { const base = SCHED_MS[schedule]; if (!base) return Infinity; return Math.max(2500, base / (SPEEDS[speedId]?.mult || 1)); };
+const fmtUntil = (nextDue, now, schedule) => {
+  if (schedule === "manual" || nextDue == null) return "on demand";
+  const d = nextDue - now; if (d <= 0) return "due now";
+  const s = Math.round(d / 1000); if (s < 90) return `${s}s`;
+  const m = Math.round(s / 60); if (m < 90) return `${m}m`;
+  const h = Math.round(m / 60); if (h < 48) return `${h}h`;
+  return `${Math.round(h / 24)}d`;
+};
+
+let _id = 0, _run = 0, _punch = 0;
+const nid = () => `n${++_id}`;
+const stamp = () => new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const pad = (n) => String(n).padStart(4, "0");
+const wordCount = (t) => (t.trim() ? t.trim().split(/\s+/).length : 0);
+const noteDefaults = (n) => ({ then: "", length: "medium", ...n });
+
+const TEMPLATES = {
+  blank:      (s) => ({ title: "Untitled", directive: "", content: "", agentic: !!s.newNoteAgentic, useWeb: false, useContext: false, schedule: s.defaultSchedule || "manual" }),
+  briefing:   () => ({ title: "Morning Briefing", directive: "Search the web for the 4 most important AI / tech stories today. Each as one punchy line. End with one thing worth watching.", content: "", agentic: true, useWeb: true, useContext: false, schedule: "daily" }),
+  reflection: () => ({ title: "Weekly Reflection", directive: "Read my other notes and their latest results below. Ask me 3 sharp reflection questions I seem to be avoiding. Be direct, not generic.", content: "", agentic: true, useWeb: false, useContext: true, schedule: "weekly" }),
+  sharpener:  () => ({ title: "Idea Sharpener", directive: "Take the rough idea in this note. Give me the core in one line, the biggest flaw, and the strongest version of it.", content: "", agentic: true, useWeb: false, useContext: false, schedule: "manual" }),
+  digest:     () => ({ title: "Daily Digest", directive: "Read the latest results from my other agentic notes below. Weave them into one tight 5-line digest of what matters today. No fluff.", content: "", agentic: true, useWeb: false, useContext: true, schedule: "daily" }),
+};
+const TEMPLATE_LIST = [
+  ["blank", "Blank note", "still ink, no job"],
+  ["briefing", "Morning Briefing", "web · daily"],
+  ["reflection", "Weekly Reflection", "your notes · weekly"],
+  ["sharpener", "Idea Sharpener", "manual"],
+  ["digest", "Daily Digest", "chains your agents · daily"],
+];
+
+const initNotes = () => ([
+  { id: nid(), title: "Morning Briefing", directive: "Search the web for the 4 most important AI / tech stories today. Each as one punchy line. End with one thing worth watching.", content: "", agentic: true, useWeb: true, useContext: false, schedule: "daily", runs: [], status: "idle" },
+  { id: nid(), title: "Weekly Reflection", directive: "Read my other notes and their latest results below. Ask me 3 sharp reflection questions I seem to be avoiding. Be direct, not generic.", content: "", agentic: true, useWeb: false, useContext: true, schedule: "weekly", runs: [], status: "idle" },
+  { id: nid(), title: "Idea Sharpener", directive: "Take the rough idea in this note. Give me the core in one line, the biggest flaw, and the strongest version of it.", content: "A notes app where every note is a small program — you write what you want in plain English and the note goes and does it on a schedule.", agentic: true, useWeb: false, useContext: false, schedule: "manual", runs: [], status: "idle" },
+  { id: nid(), title: "Reading list", directive: "", content: "A still note. Plain ink, no job to do.\n\n— Gödel, Escher, Bach\n— Thinking in Systems", agentic: false, useWeb: false, useContext: false, schedule: "manual", runs: [], status: "idle" },
+].map((n) => noteDefaults({ ...n, nextDue: n.agentic && SCHED_MS[n.schedule] ? Date.now() + SCHED_MS[n.schedule] : null })));
+
+function Logo({ size = 28, C, nib, slit, pulse, animate = false }) {
+  const _nib = nib ?? C.ink, _slit = slit ?? C.sheet, _pulse = pulse ?? C.cobalt;
+  return (
+    <svg width={size} height={size} viewBox="0 0 48 48" fill="none" style={{ display: "block" }} aria-label="Quill">
+      <path d="M24 5 C31 5 35 12 35 22 L24 43 L13 22 C13 12 17 5 24 5 Z" fill={_nib} style={animate ? { transformOrigin: "center", animation: "nibIn .6s cubic-bezier(.2,.8,.2,1) both" } : undefined} />
+      <line x1="24" y1="17.5" x2="24" y2="35" stroke={_slit} strokeWidth="1.3" opacity="0.45" />
+      <circle cx="24" cy="14.8" r="1.7" fill={_slit} opacity="0.8" />
+      <polyline points="5,20 17,20 20,12.5 24,27.5 28,20 43,20" fill="none" stroke={_pulse} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={animate ? { strokeDasharray: 95, strokeDashoffset: 95, animation: "pulseDraw 1s ease .5s forwards" } : undefined} />
+    </svg>
+  );
+}
+function Mark({ status, size = 8, C }) {
+  const col = { idle: C.railMuted, working: C.cobalt, done: C.amber, error: C.red }[status] || C.railMuted;
+  const w = status === "working";
+  return (
+    <span style={{ position: "relative", display: "inline-flex", width: size, height: size }}>
+      {w && <span style={{ position: "absolute", inset: 0, borderRadius: "50%", background: col, animation: "ping 1.5s cubic-bezier(0,0,.2,1) infinite" }} />}
+      <span style={{ position: "relative", width: size, height: size, borderRadius: "50%", background: col, boxShadow: w ? `0 0 7px ${col}` : "none" }} />
+    </span>
+  );
+}
+function Chip({ on, onClick, label, C }) {
+  return (
+    <button onClick={onClick} style={{ display: "inline-flex", alignItems: "center", gap: 7, padding: "6px 11px", background: on ? C.cobalt + "26" : "transparent", border: `1px solid ${on ? C.cobalt + "99" : C.railLine}`, borderRadius: 7, color: on ? C.railText : C.railMuted, fontFamily: SANS, fontSize: 12, cursor: "pointer" }}>
+      <span style={{ width: 6, height: 6, borderRadius: "50%", background: on ? C.cobalt : C.railMuted }} />{label}
+    </button>
+  );
+}
+function Toggle({ on, onClick, C }) {
+  return (
+    <button onClick={onClick} role="switch" aria-checked={on} style={{ width: 42, height: 24, borderRadius: 24, border: "none", cursor: "pointer", background: on ? C.cobalt : C.rule, position: "relative", transition: "background .15s", flexShrink: 0 }}>
+      <span style={{ position: "absolute", top: 2, left: on ? 20 : 2, width: 20, height: 20, borderRadius: "50%", background: "#fff", boxShadow: "0 1px 3px rgba(0,0,0,.35)", transition: "left .15s" }} />
+    </button>
+  );
+}
+const btnGhost = (C) => ({ flex: 1, padding: "9px 12px", background: C.sheet, color: C.ink, border: `1px solid ${C.rule}`, borderRadius: 9, fontFamily: SANS, fontSize: 13, fontWeight: 500, cursor: "pointer", textAlign: "left" });
+const NAV = [["notes", "✎", "Notes"], ["desk", "▦", "Desk"], ["ledger", "≣", "Ledger"], ["ask", "❝", "Ask"], ["settings", "⚙", "Settings"]];
+
+function Library({ C, SERIF, floating, notes, selId, openNote, newNoteWith, agentCount, runAllDue, busy, setEnding, page, setPage, narrow, autopilot, setAutopilot, speedLabel }) {
+  const [search, setSearch] = useState("");
+  const [tmplOpen, setTmplOpen] = useState(false);
+  const q = search.trim().toLowerCase();
+  const shown = q ? notes.filter((n) => `${n.title} ${n.content} ${n.directive}`.toLowerCase().includes(q)) : notes;
+  return (
+    <aside style={{ width: 252, minWidth: 252, background: C.lib, borderRight: `1px solid ${C.rule}`, display: "flex", flexDirection: "column", height: "100%", ...(floating ? { position: "absolute", zIndex: 30, top: 0, left: 0, boxShadow: "0 0 50px rgba(0,0,0,.3)" } : {}) }}>
+      <div style={{ padding: "20px 18px 14px", borderBottom: `1px solid ${C.rule}` }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 11 }}>
+          <Logo size={30} C={C} />
+          <div>
+            <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
+              <span style={{ fontFamily: SERIF, fontSize: 22, fontWeight: 600, color: C.ink, letterSpacing: "-0.01em", lineHeight: 1 }}>Quill</span>
+              <span style={{ fontFamily: MONO, fontSize: 9, color: C.inkFaint, letterSpacing: "0.18em" }}>AGENTIC</span>
+            </div>
+            <div style={{ fontFamily: SANS, fontSize: 11, color: C.inkSoft, marginTop: 4 }}>Write a note. Give it a job.</div>
+          </div>
+        </div>
+      </div>
+
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 4, padding: "10px 12px 6px" }}>
+        {NAV.map(([p, g, t]) => {
+          const on = page === p;
+          return (
+            <button key={p} onClick={() => setPage(p)} style={{ flex: "1 1 28%", display: "flex", flexDirection: "column", alignItems: "center", gap: 3, padding: "7px 4px", border: `1px solid ${on ? C.ink : "transparent"}`, background: on ? C.sheet : "transparent", borderRadius: 8, cursor: "pointer", color: on ? C.ink : C.inkSoft }}>
+              <span style={{ fontSize: 13 }}>{g}</span>
+              <span style={{ fontFamily: MONO, fontSize: 8.5, letterSpacing: "0.06em" }}>{t}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      <div style={{ padding: "4px 12px 8px", position: "relative" }}>
+        <div style={{ display: "flex", gap: 6 }}>
+          <button onClick={() => newNoteWith("blank")} style={btnGhost(C)}>+ New note</button>
+          <button onClick={() => setTmplOpen((v) => !v)} title="From a template" style={{ width: 38, background: C.sheet, color: C.inkSoft, border: `1px solid ${C.rule}`, borderRadius: 9, cursor: "pointer", fontSize: 13 }}>▾</button>
+        </div>
+        {tmplOpen && (
+          <div style={{ position: "absolute", zIndex: 40, left: 12, right: 12, marginTop: 6, background: C.sheet, border: `1px solid ${C.rule}`, borderRadius: 10, boxShadow: "0 14px 36px rgba(0,0,0,.22)", overflow: "hidden", animation: "popin .16s ease both" }}>
+            {TEMPLATE_LIST.map(([id, name, hint]) => (
+              <button key={id} onClick={() => { newNoteWith(id); setTmplOpen(false); }} onMouseEnter={(e) => (e.currentTarget.style.background = C.lib)} onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
+                style={{ width: "100%", textAlign: "left", padding: "9px 12px", background: "transparent", border: "none", borderBottom: `1px solid ${C.rule}`, cursor: "pointer" }}>
+                <div style={{ fontFamily: SANS, fontSize: 13, color: C.ink, fontWeight: 500 }}>{name}</div>
+                <div style={{ fontFamily: MONO, fontSize: 9.5, color: C.inkFaint, marginTop: 2 }}>{hint}</div>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div style={{ padding: "0 12px 8px" }}>
+        <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search notes…" type="text" style={{ width: "100%", boxSizing: "border-box", background: C.sheet, border: `1px solid ${C.rule}`, borderRadius: 8, padding: "8px 10px", fontFamily: SANS, fontSize: 12.5, color: C.ink }} />
+      </div>
+
+      <div style={{ flex: 1, overflowY: "auto", padding: "0 8px 8px" }}>
+        {shown.length === 0 && <div style={{ fontFamily: SANS, fontSize: 12.5, color: C.inkFaint, padding: "14px 11px" }}>Nothing matches “{search}”.</div>}
+        {shown.map((n) => {
+          const active = n.id === selId && page === "notes";
+          return (
+            <button key={n.id} onClick={() => openNote(n.id)} onMouseEnter={(e) => { if (!active) e.currentTarget.style.background = C.paper; }} onMouseLeave={(e) => { if (!active) e.currentTarget.style.background = "transparent"; }}
+              style={{ width: "100%", textAlign: "left", padding: "10px 11px", marginBottom: 3, background: active ? C.sheet : "transparent", border: `1px solid ${active ? C.rule : "transparent"}`, borderRadius: 8, cursor: "pointer", display: "flex", gap: 10, alignItems: "flex-start", transition: "background .12s" }}>
+              <span style={{ marginTop: 4, width: 8, height: 8, borderRadius: "50%", flexShrink: 0, background: n.agentic ? ({ idle: C.inkFaint, working: C.cobalt, done: C.amber, error: C.red }[n.status]) : "transparent", border: n.agentic ? "none" : `1.5px solid ${C.inkFaint}`, boxShadow: n.status === "working" ? `0 0 6px ${C.cobalt}` : "none" }} />
+              <span style={{ flex: 1, minWidth: 0 }}>
+                <span style={{ display: "block", fontFamily: SERIF, fontSize: 14.5, color: C.ink, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{n.title || "Untitled"}</span>
+                <span style={{ display: "block", fontFamily: MONO, fontSize: 10, color: n.agentic ? C.inkSoft : C.inkFaint, marginTop: 3, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{n.agentic ? `↻ ${n.schedule}${n.then ? " · ↦" : ""}${n.runs.length ? ` · ${n.runs.length}×` : ""}` : "still note"}</span>
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      <div style={{ padding: 12, borderTop: `1px solid ${C.rule}` }}>
+        <button onClick={() => setAutopilot(!autopilot)} title="Run armed notes automatically while Quill is open" style={{ width: "100%", display: "flex", alignItems: "center", gap: 9, padding: "9px 11px", marginBottom: 9, background: autopilot ? C.cobalt + "1A" : "transparent", border: `1px solid ${autopilot ? C.cobalt + "66" : C.rule}`, borderRadius: 9, cursor: "pointer" }}>
+          <span style={{ position: "relative", width: 9, height: 9, flexShrink: 0 }}>
+            {autopilot && <span style={{ position: "absolute", inset: 0, borderRadius: "50%", background: C.cobalt, animation: "ping 1.6s cubic-bezier(0,0,.2,1) infinite" }} />}
+            <span style={{ position: "relative", display: "block", width: 9, height: 9, borderRadius: "50%", background: autopilot ? C.cobalt : C.inkFaint }} />
+          </span>
+          <span style={{ flex: 1, textAlign: "left" }}>
+            <span style={{ display: "block", fontFamily: SANS, fontSize: 12.5, fontWeight: 600, color: C.ink }}>Autopilot</span>
+            <span style={{ display: "block", fontFamily: MONO, fontSize: 9, color: C.inkSoft, marginTop: 2, letterSpacing: "0.04em" }}>{autopilot ? `LIVE · ${speedLabel}` : "OFF"}</span>
+          </span>
+        </button>
+        <div style={{ fontFamily: MONO, fontSize: 9.5, color: C.inkFaint, letterSpacing: "0.08em", marginBottom: 8 }}>{agentCount} AGENT{agentCount === 1 ? "" : "S"} ARMED</div>
+        <button onClick={runAllDue} disabled={busy} onMouseEnter={(e) => { if (!busy) e.currentTarget.style.transform = "translateY(-1px)"; }} onMouseLeave={(e) => { e.currentTarget.style.transform = "none"; }}
+          style={{ width: "100%", padding: "10px 12px", background: busy ? C.rule : C.ink, color: busy ? C.inkSoft : C.sheet, border: "none", borderRadius: 9, fontFamily: SANS, fontSize: 12.5, fontWeight: 600, cursor: busy ? "default" : "pointer", transition: "transform .12s" }}>
+          {busy ? "Running…" : "▶ Run all due notes"}
+        </button>
+        <button onClick={() => setEnding(true)} style={{ width: "100%", marginTop: 8, padding: "7px", background: "transparent", border: "none", color: C.inkFaint, fontFamily: MONO, fontSize: 10.5, letterSpacing: "0.06em", cursor: "pointer" }}>⏻ end session</button>
+      </div>
+    </aside>
+  );
+}
+
+function Sheet({ C, SERIF, sel, patch, narrow, dupNote, delNote, exportNote, fontSize }) {
+  const [menu, setMenu] = useState(false);
+  const last = sel.runs.find((r) => r.status !== "pending");
+  const item = (label, onClick, danger) => (
+    <button onClick={() => { onClick(); setMenu(false); }} onMouseEnter={(e) => (e.currentTarget.style.background = C.lib)} onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
+      style={{ width: "100%", textAlign: "left", padding: "9px 13px", background: "transparent", border: "none", borderBottom: `1px solid ${C.rule}`, cursor: "pointer", fontFamily: SANS, fontSize: 13, color: danger ? C.red : C.ink }}>{label}</button>
+  );
+  return (
+    <section style={{ flex: 1, minWidth: 0, background: C.paper, height: "100%", overflowY: "auto", display: "flex", justifyContent: "center" }}>
+      <div style={{ width: "100%", maxWidth: 700, background: C.sheet, minHeight: "100%", borderLeft: narrow ? "none" : `1px solid ${C.rule}`, borderRight: narrow ? "none" : `1px solid ${C.rule}`, padding: narrow ? "26px 22px 60px" : "48px 30px 90px", boxSizing: "border-box", position: "relative" }}>
+        {!narrow && <div style={{ position: "absolute", top: 0, bottom: 0, left: 62, width: 1, background: C.rule, opacity: .7 }} />}
+        <div style={{ paddingLeft: narrow ? 0 : 46 }}>
+          <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
+            <input value={sel.title} onChange={(e) => patch(sel.id, { title: e.target.value })} placeholder="Untitled" style={{ flex: 1, minWidth: 0, background: "transparent", border: "none", color: C.ink, fontFamily: SERIF, fontSize: 31, fontWeight: 600, letterSpacing: "-0.015em" }} />
+            <div style={{ position: "relative", flexShrink: 0, paddingTop: 8 }}>
+              <button onClick={() => setMenu((v) => !v)} title="Note actions" style={{ background: "transparent", border: `1px solid ${C.rule}`, color: C.inkSoft, borderRadius: 8, padding: "5px 11px", fontSize: 15, cursor: "pointer", lineHeight: 1 }}>⋯</button>
+              {menu && (
+                <div style={{ position: "absolute", right: 0, marginTop: 6, zIndex: 20, width: 168, background: C.sheet, border: `1px solid ${C.rule}`, borderRadius: 10, boxShadow: "0 14px 36px rgba(0,0,0,.22)", overflow: "hidden", animation: "popin .16s ease both" }}>
+                  {item("Duplicate", () => dupNote(sel.id))}
+                  {item("Export .md", () => exportNote(sel.id))}
+                  {item("Delete", () => delNote(sel.id), true)}
+                </div>
+              )}
+            </div>
+          </div>
+          <div style={{ fontFamily: MONO, fontSize: 10.5, color: C.inkFaint, letterSpacing: "0.06em", marginTop: 8, display: "flex", gap: 14, flexWrap: "wrap" }}>
+            <span>{sel.agentic ? `↻ ${sel.schedule}` : "still note"}</span><span>{wordCount(sel.content)} words</span>{last && <span>last run {last.at}</span>}
+          </div>
+          <div style={{ height: 1, background: C.rule, margin: "18px 0 26px" }} />
+          <textarea value={sel.content} onChange={(e) => patch(sel.id, { content: e.target.value })} placeholder="Start writing…" rows={narrow ? 10 : 13} style={{ width: "100%", resize: "vertical", background: "transparent", border: "none", color: C.ink, fontFamily: SERIF, fontSize: fontSize, lineHeight: 1.74, boxSizing: "border-box" }} />
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function copyOut(e, text) {
+  const el = e.currentTarget;
+  try { navigator.clipboard.writeText(text); el.textContent = "copied"; setTimeout(() => { el.textContent = "copy"; }, 1200); } catch { el.textContent = "—"; }
+}
+
+function Rail({ C, SERIF, sel, notes, patch, runAgent, setSchedule, toggleBrain, now, narrow }) {
+  const targets = notes.filter((n) => n.id !== sel.id && n.agentic && n.directive.trim());
+  return (
+    <aside className="rail-scope" style={{ width: narrow ? "100%" : 348, minWidth: narrow ? 0 : 348, background: C.rail, borderLeft: narrow ? "none" : "1px solid #000", height: "100%", display: "flex", flexDirection: "column", boxShadow: sel.status === "working" ? `inset 0 1px 0 ${C.cobalt}55` : "none" }}>
+      <div style={{ padding: "14px 16px 12px", borderBottom: `1px solid ${C.railLine}`, background: "linear-gradient(180deg,#1d242b22,transparent)" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 9, marginBottom: sel.agentic ? 11 : 0 }}>
+          <Mark status={sel.agentic ? sel.status : "idle"} size={9} C={C} />
+          <span style={{ fontFamily: MONO, fontSize: 10.5, color: C.railMuted, letterSpacing: "0.13em" }}>{sel.agentic ? `AGENT · ${sel.status.toUpperCase()}` : "STILL NOTE"}</span>
+          <label style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 6, fontFamily: SANS, fontSize: 11.5, color: C.railText, cursor: "pointer", userSelect: "none" }}>
+            <input type="checkbox" checked={sel.agentic} onChange={(e) => toggleBrain(sel.id, e.target.checked)} style={{ accentColor: C.cobalt }} />give it a brain
+          </label>
+        </div>
+        {sel.agentic && (
+          <div style={{ display: "flex" }}>
+            {[["NEXT", fmtUntil(sel.nextDue, now, sel.schedule)], ["PUNCHES", String(sel.runs.filter((r) => r.status !== "pending").length)], ["LAST", sel.runs.find((r) => r.status !== "pending")?.at || "—"]].map(([k, v], i) => (
+              <div key={k} style={{ flex: 1, borderLeft: i ? `1px solid ${C.railLine}` : "none", paddingLeft: i ? 12 : 0 }}>
+                <div style={{ fontFamily: MONO, fontSize: 8.5, color: C.railMuted, letterSpacing: "0.14em" }}>{k}</div>
+                <div style={{ fontFamily: MONO, fontSize: 11.5, color: k === "NEXT" && v === "due now" ? C.cobalt : C.railText, marginTop: 3 }}>{v}</div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+      {!sel.agentic ? (
+        <div style={{ padding: "44px 26px", textAlign: "center", color: C.railMuted, fontFamily: SANS, fontSize: 13.5, lineHeight: 1.6 }}>This note just sits still.<br />Flip <span style={{ color: C.railText }}>give it a brain</span> to make it run.</div>
+      ) : (
+        <div style={{ flex: 1, overflowY: "auto", padding: "16px 16px 28px" }}>
+          <div style={{ fontFamily: MONO, fontSize: 9.5, color: C.cobalt, letterSpacing: "0.16em", marginBottom: 8 }}>DIRECTIVE</div>
+          <div style={{ position: "relative", overflow: "hidden", borderRadius: 8 }}>
+            <textarea value={sel.directive} onChange={(e) => patch(sel.id, { directive: e.target.value })} placeholder="Every morning, search the web and give me a 4-line AI digest." rows={4} style={{ width: "100%", resize: "vertical", background: C.railField, color: C.railText, border: `1px solid ${C.railLine}`, borderRadius: 8, fontFamily: MONO, fontSize: 12.5, lineHeight: 1.55, padding: 11, boxSizing: "border-box", display: "block" }} />
+            {sel.status === "working" && <div style={{ position: "absolute", inset: 0, pointerEvents: "none", background: `linear-gradient(100deg, transparent 30%, ${C.cobalt}22 50%, transparent 70%)`, backgroundSize: "200% 100%", animation: "scan 1.3s linear infinite" }} />}
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 12 }}>
+            <Chip on={sel.useWeb} onClick={() => patch(sel.id, { useWeb: !sel.useWeb })} label="search the web" C={C} />
+            <Chip on={sel.useContext} onClick={() => patch(sel.id, { useContext: !sel.useContext })} label="read my notes" C={C} />
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 12 }}>
+            <span style={{ fontFamily: MONO, fontSize: 9.5, color: C.railMuted, letterSpacing: "0.1em" }}>LENGTH</span>
+            <div style={{ display: "flex", background: C.railField, border: `1px solid ${C.railLine}`, borderRadius: 7, padding: 2, gap: 2 }}>
+              {[["short", "S"], ["medium", "M"], ["long", "L"]].map(([v, t]) => (
+                <button key={v} onClick={() => patch(sel.id, { length: v })} style={{ padding: "5px 12px", border: "none", borderRadius: 5, background: (sel.length || "medium") === v ? C.cobalt : "transparent", color: (sel.length || "medium") === v ? "#0A0E1C" : C.railMuted, fontFamily: MONO, fontSize: 11, fontWeight: 600, cursor: "pointer" }}>{t}</button>
+              ))}
+            </div>
+          </div>
+          <div style={{ display: "flex", gap: 9, marginTop: 12, alignItems: "center" }}>
+            <select value={sel.schedule} onChange={(e) => setSchedule(sel.id, e.target.value)} style={{ background: C.railField, color: C.railText, border: `1px solid ${C.railLine}`, borderRadius: 7, padding: "8px 9px", fontFamily: MONO, fontSize: 11.5, flex: 1 }}>
+              <option value="manual">runs: manual</option><option value="hourly">runs: hourly</option><option value="daily">runs: daily</option><option value="weekly">runs: weekly</option>
+            </select>
+            <button onClick={() => runAgent(sel)} disabled={sel.status === "working" || !sel.directive.trim()} onMouseEnter={(e) => { if (sel.status !== "working" && sel.directive.trim()) e.currentTarget.style.filter = "brightness(1.1)"; }} onMouseLeave={(e) => { e.currentTarget.style.filter = "none"; }}
+              style={{ padding: "8px 18px", background: sel.status === "working" ? C.railRaise : C.cobalt, color: sel.status === "working" ? C.railMuted : "#0A0E1C", border: "none", borderRadius: 7, fontFamily: SANS, fontSize: 12.5, fontWeight: 650, cursor: sel.directive.trim() && sel.status !== "working" ? "pointer" : "default", boxShadow: sel.status !== "working" && sel.directive.trim() ? `0 0 16px ${C.cobalt}44` : "none", transition: "filter .12s" }}>
+              {sel.status === "working" ? "thinking…" : "Run now"}
+            </button>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 11 }}>
+            <span style={{ fontFamily: MONO, fontSize: 9.5, color: C.railMuted, letterSpacing: "0.1em", whiteSpace: "nowrap" }}>THEN RUN ↦</span>
+            <select value={sel.then || ""} onChange={(e) => patch(sel.id, { then: e.target.value })} style={{ flex: 1, background: C.railField, color: sel.then ? C.railText : C.railMuted, border: `1px solid ${C.railLine}`, borderRadius: 7, padding: "8px 9px", fontFamily: MONO, fontSize: 11.5 }}>
+              <option value="">nothing</option>
+              {targets.map((t) => <option key={t.id} value={t.id}>{t.title || "Untitled"}</option>)}
+            </select>
+          </div>
+          {sel.useContext && <div style={{ fontFamily: MONO, fontSize: 10, color: C.railMuted, marginTop: 9, lineHeight: 1.5 }}>↳ reads your other notes <span style={{ color: C.cobalt }}>and their latest results</span> before it runs.</div>}
+          {sel.then && <div style={{ fontFamily: MONO, fontSize: 10, color: C.railMuted, marginTop: 6, lineHeight: 1.5 }}>↳ when this stamps, it triggers the next note. that's a pipeline.</div>}
+          <div style={{ display: "flex", alignItems: "center", gap: 8, margin: "26px 0 12px" }}>
+            <span style={{ fontFamily: MONO, fontSize: 9.5, color: C.railMuted, letterSpacing: "0.16em" }}>LEDGER</span>
+            <span style={{ flex: 1, height: 1, background: C.railLine }} />
+          </div>
+          {sel.runs.length === 0 ? (
+            <div style={{ fontFamily: MONO, fontSize: 11.5, color: C.railMuted, padding: "10px 2px" }}>hasn't run yet. hit Run now.</div>
+          ) : sel.runs.map((r, i) => {
+            const pend = r.status === "pending", ink = pend ? C.cobalt : r.ok ? C.amber : C.red, label = pend ? "RUNNING" : r.ok ? "STAMPED" : "JAMMED";
+            return (
+              <div key={r.id} style={{ display: "flex", background: C.railRaise, borderRadius: 9, marginBottom: 8, overflow: "hidden", animation: i === 0 && !pend ? "stampin .36s cubic-bezier(.2,.85,.25,1)" : "none" }}>
+                <div style={{ width: 56, flexShrink: 0, background: C.railStub, borderRight: `1px dashed ${C.railLine}`, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: "10px 4px", gap: 5 }}>
+                  <span style={{ fontSize: 15, color: ink, transform: "rotate(-7deg)", filter: pend ? "none" : `drop-shadow(0 0 4px ${ink}66)` }}>{pend ? "◌" : "⊡"}</span>
+                  <span style={{ fontFamily: MONO, fontSize: 9, color: C.railMuted, transform: "rotate(-7deg)" }}>#{pad(r.serial)}</span>
+                </div>
+                <div style={{ flex: 1, minWidth: 0, padding: "10px 13px" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                    <span style={{ fontFamily: MONO, fontSize: 10, color: ink, letterSpacing: "0.1em", display: "flex", alignItems: "center", gap: 6 }}>{pend && <Mark status="working" size={6} C={C} />}{label}{r.auto && !pend && <span style={{ color: C.railMuted, letterSpacing: "0.08em" }}>· AUTO</span>}</span>
+                    <span style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                      {!pend && r.ok && <button onClick={(e) => copyOut(e, r.body)} style={{ background: "transparent", border: "none", color: C.railMuted, fontFamily: MONO, fontSize: 9.5, letterSpacing: "0.08em", cursor: "pointer" }}>copy</button>}
+                      <span style={{ fontFamily: MONO, fontSize: 10.5, color: C.railMuted }}>{r.at}</span>
+                    </span>
+                  </div>
+                  {!pend ? <div style={{ fontFamily: SANS, fontSize: 13, lineHeight: 1.6, color: C.railText, whiteSpace: "pre-wrap" }}>{r.body}</div> : <div style={{ fontFamily: MONO, fontSize: 11.5, color: C.railMuted }}>note is working…</div>}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </aside>
+  );
+}
+
+function Desk({ C, SERIF, notes, openNote, runAgent, runAllDue, busy, now, autopilot, speedLabel, narrow }) {
+  const agents = notes.filter((n) => n.agentic && n.directive.trim());
+  const allRuns = notes.flatMap((n) => n.runs.filter((r) => r.status !== "pending").map((r) => ({ ...r, note: n.title, noteId: n.id }))).sort((a, b) => b.serial - a.serial);
+  const punches = allRuns.length;
+  const scheduled = agents.filter((n) => n.schedule !== "manual").length;
+  const stats = [[String(notes.length), "NOTES"], [String(agents.length), "AGENTS"], [String(punches), "PUNCHES"], [String(scheduled), "SCHEDULED"]];
+  const shownRuns = allRuns.slice(0, 10);
+  const titleOf = (id) => notes.find((n) => n.id === id)?.title || "next";
+  return (
+    <section style={{ flex: 1, minWidth: 0, background: C.paper, height: "100%", overflowY: "auto", display: "flex", justifyContent: "center" }}>
+      <div style={{ width: "100%", maxWidth: 860, padding: narrow ? "26px 20px 70px" : "44px 38px 90px", boxSizing: "border-box" }}>
+        <div style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between", gap: 16, flexWrap: "wrap" }}>
+          <div>
+            <div style={{ fontFamily: SERIF, fontSize: 34, fontWeight: 600, color: C.ink, letterSpacing: "-0.02em" }}>The Desk</div>
+            <div style={{ display: "flex", alignItems: "center", gap: 9, marginTop: 7 }}>
+              <span style={{ position: "relative", width: 8, height: 8 }}>
+                {autopilot && <span style={{ position: "absolute", inset: 0, borderRadius: "50%", background: C.cobalt, animation: "ping 1.6s cubic-bezier(0,0,.2,1) infinite" }} />}
+                <span style={{ position: "relative", display: "block", width: 8, height: 8, borderRadius: "50%", background: autopilot ? C.cobalt : C.inkFaint }} />
+              </span>
+              <span style={{ fontFamily: MONO, fontSize: 11, color: C.inkSoft, letterSpacing: "0.06em" }}>{autopilot ? `AUTOPILOT LIVE · ${speedLabel}` : "AUTOPILOT OFF"} · {new Date(now).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</span>
+            </div>
+          </div>
+          <button onClick={runAllDue} disabled={busy} style={{ padding: "10px 18px", background: busy ? C.rule : C.ink, color: busy ? C.inkSoft : C.sheet, border: "none", borderRadius: 9, fontFamily: SANS, fontSize: 12.5, fontWeight: 600, cursor: busy ? "default" : "pointer" }}>{busy ? "Running…" : "▶ Run all due notes"}</button>
+        </div>
+        <div style={{ display: "flex", gap: 10, marginTop: 22, flexWrap: "wrap" }}>
+          {stats.map(([v, k]) => (
+            <div key={k} style={{ flex: "1 1 120px", background: C.sheet, border: `1px solid ${C.rule}`, borderRadius: 12, padding: "16px 14px" }}>
+              <div style={{ fontFamily: SERIF, fontSize: 30, fontWeight: 600, color: C.ink }}>{v}</div>
+              <div style={{ fontFamily: MONO, fontSize: 9, color: C.inkFaint, letterSpacing: "0.12em", marginTop: 4 }}>{k}</div>
+            </div>
+          ))}
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, margin: "34px 0 12px" }}>
+          <span style={{ fontFamily: MONO, fontSize: 10, color: C.inkFaint, letterSpacing: "0.16em" }}>AGENTS</span>
+          <span style={{ flex: 1, height: 1, background: C.rule }} />
+        </div>
+        {agents.length === 0 ? (
+          <div style={{ fontFamily: SANS, fontSize: 13.5, color: C.inkSoft, padding: "10px 2px" }}>No agents armed yet. Open a note and flip <span style={{ color: C.ink }}>give it a brain</span>.</div>
+        ) : agents.map((n) => {
+          const next = fmtUntil(n.nextDue, now, n.schedule), due = next === "due now";
+          return (
+            <div key={n.id} style={{ display: "flex", alignItems: "center", gap: 12, background: C.sheet, border: `1px solid ${due ? C.cobalt + "66" : C.rule}`, borderRadius: 11, padding: "12px 14px", marginBottom: 8 }}>
+              <Mark status={n.status} size={9} C={C} />
+              <button onClick={() => openNote(n.id)} style={{ background: "transparent", border: "none", textAlign: "left", cursor: "pointer", flex: 1, minWidth: 0 }}>
+                <div style={{ fontFamily: SERIF, fontSize: 16, color: C.ink, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{n.title || "Untitled"}{n.then && <span style={{ fontFamily: MONO, fontSize: 10.5, color: C.inkSoft }}>  ↦ {titleOf(n.then)}</span>}</div>
+                <div style={{ fontFamily: MONO, fontSize: 10, color: C.inkSoft, marginTop: 3 }}>↻ {n.schedule} · next <span style={{ color: due ? C.cobalt : C.inkSoft }}>{next}</span> · {n.runs.filter((r) => r.status !== "pending").length}×</div>
+              </button>
+              <button onClick={() => runAgent(n)} disabled={n.status === "working"} style={{ padding: "7px 15px", background: n.status === "working" ? C.rule : C.cobalt, color: n.status === "working" ? C.inkSoft : "#0A0E1C", border: "none", borderRadius: 7, fontFamily: SANS, fontSize: 12, fontWeight: 600, cursor: n.status === "working" ? "default" : "pointer", flexShrink: 0 }}>{n.status === "working" ? "…" : "Run"}</button>
+            </div>
+          );
+        })}
+        <div style={{ display: "flex", alignItems: "center", gap: 10, margin: "34px 0 12px" }}>
+          <span style={{ fontFamily: MONO, fontSize: 10, color: C.inkFaint, letterSpacing: "0.16em" }}>RECENT STAMPS</span>
+          <span style={{ flex: 1, height: 1, background: C.rule }} />
+        </div>
+        {shownRuns.length === 0 ? (
+          <div style={{ fontFamily: SANS, fontSize: 13.5, color: C.inkSoft, padding: "10px 2px" }}>No stamps yet. Run an agent and they'll pile up here.</div>
+        ) : shownRuns.map((r) => {
+          const ink = r.ok ? C.amber : C.red, label = r.ok ? "STAMPED" : "JAMMED";
+          return (
+            <div key={r.id} style={{ display: "flex", background: C.sheet, border: `1px solid ${C.rule}`, borderRadius: 11, marginBottom: 8, overflow: "hidden" }}>
+              <div style={{ width: 58, flexShrink: 0, background: C.paper, borderRight: `1px dashed ${C.rule}`, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 4, padding: "10px 4px" }}>
+                <span style={{ fontSize: 15, color: ink, transform: "rotate(-7deg)", filter: `drop-shadow(0 0 4px ${ink}55)` }}>⊡</span>
+                <span style={{ fontFamily: MONO, fontSize: 9, color: C.inkFaint, transform: "rotate(-7deg)" }}>#{pad(r.serial)}</span>
+              </div>
+              <div style={{ flex: 1, minWidth: 0, padding: "11px 14px" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 5, gap: 10 }}>
+                  <button onClick={() => openNote(r.noteId)} style={{ background: "transparent", border: "none", cursor: "pointer", fontFamily: SERIF, fontSize: 14, color: C.ink, padding: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", maxWidth: "60%", textAlign: "left" }}>{r.note}</button>
+                  <span style={{ fontFamily: MONO, fontSize: 9.5, color: ink, letterSpacing: "0.1em" }}>{label}{r.auto ? " · AUTO" : ""} · {r.at}</span>
+                </div>
+                <div style={{ fontFamily: SANS, fontSize: 12.5, lineHeight: 1.55, color: C.inkSoft, whiteSpace: "pre-wrap", maxHeight: 66, overflow: "hidden" }}>{r.body}</div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+/* ── Ledger: filterable archive of every stamp ── */
+function Ledger({ C, SERIF, notes, openNote, narrow }) {
+  const [filter, setFilter] = useState("all");
+  const [search, setSearch] = useState("");
+  const all = notes.flatMap((n) => n.runs.filter((r) => r.status !== "pending").map((r) => ({ ...r, note: n.title, noteId: n.id }))).sort((a, b) => b.serial - a.serial);
+  const q = search.trim().toLowerCase();
+  const list = all.filter((r) => {
+    if (filter === "stamped" && !r.ok) return false;
+    if (filter === "jammed" && r.ok) return false;
+    if (filter === "auto" && !r.auto) return false;
+    if (q && !`${r.note} ${r.body}`.toLowerCase().includes(q)) return false;
+    return true;
+  });
+  const FILT = [["all", "All"], ["stamped", "Stamped"], ["jammed", "Jammed"], ["auto", "Auto"]];
+  return (
+    <section style={{ flex: 1, minWidth: 0, background: C.paper, height: "100%", overflowY: "auto", display: "flex", justifyContent: "center" }}>
+      <div style={{ width: "100%", maxWidth: 800, padding: narrow ? "26px 20px 80px" : "44px 38px 90px", boxSizing: "border-box" }}>
+        <div style={{ fontFamily: SERIF, fontSize: 34, fontWeight: 600, color: C.ink, letterSpacing: "-0.02em" }}>Ledger</div>
+        <div style={{ fontFamily: SANS, fontSize: 13.5, color: C.inkSoft, marginTop: 5 }}>Every stamp this session — {all.length} total.</div>
+        <div style={{ display: "flex", gap: 10, marginTop: 20, flexWrap: "wrap", alignItems: "center" }}>
+          <div style={{ display: "flex", background: C.sheet, border: `1px solid ${C.rule}`, borderRadius: 9, padding: 3, gap: 2 }}>
+            {FILT.map(([v, t]) => (
+              <button key={v} onClick={() => setFilter(v)} style={{ padding: "6px 14px", border: "none", borderRadius: 6, background: filter === v ? C.ink : "transparent", color: filter === v ? C.sheet : C.inkSoft, fontFamily: SANS, fontSize: 12.5, fontWeight: 600, cursor: "pointer" }}>{t}</button>
+            ))}
+          </div>
+          <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search results…" type="text" style={{ flex: "1 1 180px", boxSizing: "border-box", background: C.sheet, border: `1px solid ${C.rule}`, borderRadius: 9, padding: "9px 12px", fontFamily: SANS, fontSize: 13, color: C.ink }} />
+        </div>
+        <div style={{ marginTop: 18 }}>
+          {list.length === 0 ? (
+            <div style={{ fontFamily: SANS, fontSize: 13.5, color: C.inkSoft, padding: "16px 2px" }}>{all.length === 0 ? "No stamps yet. Run an agent and they'll archive here." : `Nothing matches this filter${q ? ` and “${search}”` : ""}.`}</div>
+          ) : list.map((r) => {
+            const ink = r.ok ? C.amber : C.red, label = r.ok ? "STAMPED" : "JAMMED";
+            return (
+              <div key={r.id} style={{ display: "flex", background: C.sheet, border: `1px solid ${C.rule}`, borderRadius: 11, marginBottom: 8, overflow: "hidden" }}>
+                <div style={{ width: 58, flexShrink: 0, background: C.paper, borderRight: `1px dashed ${C.rule}`, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 4, padding: "10px 4px" }}>
+                  <span style={{ fontSize: 15, color: ink, transform: "rotate(-7deg)", filter: `drop-shadow(0 0 4px ${ink}55)` }}>⊡</span>
+                  <span style={{ fontFamily: MONO, fontSize: 9, color: C.inkFaint, transform: "rotate(-7deg)" }}>#{pad(r.serial)}</span>
+                </div>
+                <div style={{ flex: 1, minWidth: 0, padding: "11px 14px" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 5, gap: 10 }}>
+                    <button onClick={() => openNote(r.noteId)} style={{ background: "transparent", border: "none", cursor: "pointer", fontFamily: SERIF, fontSize: 14.5, color: C.ink, padding: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", maxWidth: "55%", textAlign: "left" }}>{r.note || "Untitled"}</button>
+                    <span style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
+                      {r.ok && <button onClick={(e) => copyOut(e, r.body)} style={{ background: "transparent", border: "none", color: C.inkFaint, fontFamily: MONO, fontSize: 9.5, letterSpacing: "0.08em", cursor: "pointer" }}>copy</button>}
+                      <span style={{ fontFamily: MONO, fontSize: 9.5, color: ink, letterSpacing: "0.1em" }}>{label}{r.auto ? " · AUTO" : ""} · {r.at}</span>
+                    </span>
+                  </div>
+                  <div style={{ fontFamily: SANS, fontSize: 13, lineHeight: 1.6, color: C.ink, whiteSpace: "pre-wrap" }}>{r.body}</div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+/* ── Ask: query the whole desk ── */
+function Ask({ C, SERIF, thread, askBusy, onSend, narrow }) {
+  const [text, setText] = useState("");
+  const scrollRef = useRef(null);
+  useEffect(() => { const el = scrollRef.current; if (el) el.scrollTop = el.scrollHeight; }, [thread.length, askBusy]);
+  const send = () => { const t = text.trim(); if (!t || askBusy) return; setText(""); onSend(t); };
+  const SUGG = ["What did my agents find recently?", "What themes connect my notes?", "What am I avoiding?", "Summarize my desk in 3 lines"];
+  return (
+    <section style={{ flex: 1, minWidth: 0, background: C.paper, height: "100%", display: "flex", justifyContent: "center" }}>
+      <div style={{ width: "100%", maxWidth: 720, display: "flex", flexDirection: "column", minHeight: 0 }}>
+        <div ref={scrollRef} style={{ flex: 1, overflowY: "auto", padding: narrow ? "24px 18px 12px" : "40px 24px 16px", boxSizing: "border-box" }}>
+          <div style={{ fontFamily: SERIF, fontSize: 30, fontWeight: 600, color: C.ink, letterSpacing: "-0.02em" }}>Ask your desk</div>
+          <div style={{ fontFamily: SANS, fontSize: 13.5, color: C.inkSoft, marginTop: 5, marginBottom: 22 }}>Quill reads every note and its latest results, then answers — naming the notes it leans on.</div>
+          {thread.length === 0 && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 9, marginTop: 4 }}>
+              {SUGG.map((s) => (
+                <button key={s} onClick={() => onSend(s)} disabled={askBusy} style={{ padding: "9px 14px", background: C.sheet, border: `1px solid ${C.rule}`, borderRadius: 20, fontFamily: SANS, fontSize: 12.5, color: C.ink, cursor: "pointer" }}>{s}</button>
+              ))}
+            </div>
+          )}
+          {thread.map((m, i) => (
+            <div key={i} style={{ display: "flex", justifyContent: m.role === "user" ? "flex-end" : "flex-start", marginTop: 14 }}>
+              <div style={{ maxWidth: "82%", padding: "11px 15px", borderRadius: 14, background: m.role === "user" ? C.cobalt + "1F" : C.sheet, border: `1px solid ${m.role === "user" ? C.cobalt + "44" : C.rule}`, fontFamily: SANS, fontSize: 14, lineHeight: 1.6, color: C.ink, whiteSpace: "pre-wrap" }}>{m.content}</div>
+            </div>
+          ))}
+          {askBusy && (
+            <div style={{ display: "flex", justifyContent: "flex-start", marginTop: 14 }}>
+              <div style={{ padding: "11px 15px", borderRadius: 14, background: C.sheet, border: `1px solid ${C.rule}`, fontFamily: MONO, fontSize: 12, color: C.inkSoft, display: "flex", alignItems: "center", gap: 8 }}><Mark status="working" size={7} C={C} />reading your desk…</div>
+            </div>
+          )}
+        </div>
+        <div style={{ padding: narrow ? "10px 14px 16px" : "12px 24px 22px", borderTop: `1px solid ${C.rule}`, background: C.paper }}>
+          <div style={{ display: "flex", gap: 9, alignItems: "flex-end" }}>
+            <textarea value={text} onChange={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } }} placeholder="Ask anything about your notes…" rows={1}
+              style={{ flex: 1, resize: "none", maxHeight: 120, background: C.sheet, border: `1px solid ${C.rule}`, borderRadius: 12, padding: "12px 14px", fontFamily: SANS, fontSize: 14, color: C.ink, boxSizing: "border-box", lineHeight: 1.5 }} />
+            <button onClick={send} disabled={askBusy || !text.trim()} style={{ padding: "12px 18px", background: askBusy || !text.trim() ? C.rule : C.cobalt, color: askBusy || !text.trim() ? C.inkSoft : "#0A0E1C", border: "none", borderRadius: 11, fontFamily: SANS, fontSize: 13.5, fontWeight: 700, cursor: askBusy || !text.trim() ? "default" : "pointer", flexShrink: 0 }}>Ask</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function Section({ C, title, children }) {
+  return (<div style={{ marginTop: 30 }}><div style={{ fontFamily: MONO, fontSize: 10, color: C.inkFaint, letterSpacing: "0.16em", marginBottom: 14 }}>{title}</div>{children}</div>);
+}
+function Row({ C, label, hint, children }) {
+  return (
+    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 16, padding: "12px 0", borderBottom: `1px solid ${C.rule}` }}>
+      <div style={{ minWidth: 0 }}>
+        <div style={{ fontFamily: SANS, fontSize: 14, color: C.ink }}>{label}</div>
+        {hint && <div style={{ fontFamily: SANS, fontSize: 12, color: C.inkSoft, marginTop: 2 }}>{hint}</div>}
+      </div>
+      <div style={{ flexShrink: 0 }}>{children}</div>
+    </div>
+  );
+}
+
+function SettingsView({ C, SERIF, settings, setSettings, setAutopilot, setClockSpeed, replayIntro, setEnding, exportDesk, importDesk, narrow }) {
+  const set = (k, v) => setSettings((s) => ({ ...s, [k]: v }));
+  const accentHex = (ACCENTS[settings.accent] || ACCENTS.cobalt).hex;
+  return (
+    <section style={{ flex: 1, minWidth: 0, background: C.paper, height: "100%", overflowY: "auto", display: "flex", justifyContent: "center" }}>
+      <div style={{ width: "100%", maxWidth: 720, padding: narrow ? "26px 20px 80px" : "44px 38px 90px", boxSizing: "border-box" }}>
+        <div style={{ fontFamily: SERIF, fontSize: 34, fontWeight: 600, color: C.ink, letterSpacing: "-0.02em" }}>Settings</div>
+        <div style={{ fontFamily: SANS, fontSize: 13.5, color: C.inkSoft, marginTop: 5 }}>Make the desk yours.</div>
+
+        <Section C={C} title="AUTOPILOT">
+          <Row C={C} label="Run notes on their own" hint="While Quill is open, armed notes fire on their schedule. Close the tab and they pause.">
+            <Toggle on={settings.autopilot} onClick={() => setAutopilot(!settings.autopilot)} C={C} />
+          </Row>
+          <Row C={C} label="Clock speed" hint={(SPEEDS[settings.clockSpeed] || SPEEDS.real).hint}>
+            <select value={settings.clockSpeed} onChange={(e) => setClockSpeed(e.target.value)} style={{ background: C.sheet, color: C.ink, border: `1px solid ${C.rule}`, borderRadius: 8, padding: "8px 10px", fontFamily: SANS, fontSize: 13 }}>
+              {Object.entries(SPEEDS).map(([id, s]) => <option key={id} value={id}>{s.label}</option>)}
+            </select>
+          </Row>
+          <div style={{ fontFamily: SANS, fontSize: 12, color: C.inkSoft, marginTop: 12, lineHeight: 1.55, padding: "11px 13px", background: C.sheet, border: `1px solid ${C.rule}`, borderRadius: 10 }}>
+            Pick <b>Demo</b> speed, arm a daily note, flip autopilot on, and watch a stamp land every few seconds. Set a note's <b>then run ↦</b> to chain a pipeline.
+          </div>
+        </Section>
+
+        <Section C={C} title="DESK">
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+            {Object.entries(THEMES).map(([id, T]) => {
+              const on = settings.theme === id;
+              return (
+                <button key={id} onClick={() => set("theme", id)} style={{ flex: "1 1 120px", textAlign: "left", padding: 8, background: C.sheet, border: `2px solid ${on ? C.ink : C.rule}`, borderRadius: 12, cursor: "pointer" }}>
+                  <div style={{ height: 50, borderRadius: 8, overflow: "hidden", border: `1px solid ${T.rule}`, background: T.paper, padding: 8, boxSizing: "border-box" }}>
+                    <div style={{ background: T.ink, height: 6, width: "62%", borderRadius: 3 }} />
+                    <div style={{ background: T.inkFaint, height: 5, width: "42%", borderRadius: 3, marginTop: 6 }} />
+                    <div style={{ background: accentHex, height: 9, width: 9, borderRadius: "50%", marginTop: 7 }} />
+                  </div>
+                  <div style={{ fontFamily: SANS, fontSize: 12.5, color: C.ink, marginTop: 8, fontWeight: on ? 600 : 400 }}>{T.label}</div>
+                </button>
+              );
+            })}
+          </div>
+        </Section>
+
+        <Section C={C} title="INK">
+          <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+            {Object.entries(ACCENTS).map(([id, a]) => {
+              const on = settings.accent === id;
+              return (
+                <button key={id} onClick={() => set("accent", id)} title={a.label} style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 6, background: "transparent", border: "none", cursor: "pointer" }}>
+                  <span style={{ width: 30, height: 30, borderRadius: "50%", background: a.hex, boxShadow: on ? `0 0 0 3px ${C.paper}, 0 0 0 5px ${a.hex}` : "none" }} />
+                  <span style={{ fontFamily: MONO, fontSize: 9.5, color: on ? C.ink : C.inkFaint, letterSpacing: "0.04em" }}>{a.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </Section>
+
+        <Section C={C} title="READING TYPE">
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+            {Object.entries(SERIFS).map(([id, f]) => {
+              const on = settings.serif === id;
+              return (
+                <button key={id} onClick={() => set("serif", id)} style={{ textAlign: "left", padding: "12px 14px", background: C.sheet, border: `2px solid ${on ? C.ink : C.rule}`, borderRadius: 11, cursor: "pointer" }}>
+                  <div style={{ fontFamily: f.stack, fontSize: 20, color: C.ink }}>Aa — the quick brown fox</div>
+                  <div style={{ fontFamily: MONO, fontSize: 9.5, color: C.inkFaint, letterSpacing: "0.06em", marginTop: 6 }}>{f.label.toUpperCase()}</div>
+                </button>
+              );
+            })}
+          </div>
+          <div style={{ marginTop: 16 }}>
+            <Row C={C} label="Text size" hint={`${settings.fontSize}px on the page`}>
+              <input type="range" min={15} max={20} step={1} value={settings.fontSize} onChange={(e) => set("fontSize", Number(e.target.value))} style={{ accentColor: C.cobalt, width: 160 }} />
+            </Row>
+            <div style={{ fontFamily: SERIFS[settings.serif].stack, fontSize: settings.fontSize, color: C.ink, lineHeight: 1.7, marginTop: 14, padding: "14px 16px", background: C.sheet, border: `1px solid ${C.rule}`, borderRadius: 10 }}>
+              Most notes just sit there. Yours get a job — and run themselves.
+            </div>
+          </div>
+        </Section>
+
+        <Section C={C} title="DEFAULTS">
+          <Row C={C} label="New notes start with a brain" hint="Skip the toggle on every fresh note">
+            <Toggle on={settings.newNoteAgentic} onClick={() => set("newNoteAgentic", !settings.newNoteAgentic)} C={C} />
+          </Row>
+          <Row C={C} label="Default schedule" hint="What a new agentic note runs on">
+            <select value={settings.defaultSchedule} onChange={(e) => set("defaultSchedule", e.target.value)} style={{ background: C.sheet, color: C.ink, border: `1px solid ${C.rule}`, borderRadius: 8, padding: "8px 10px", fontFamily: SANS, fontSize: 13 }}>
+              <option value="manual">manual</option><option value="hourly">hourly</option><option value="daily">daily</option><option value="weekly">weekly</option>
+            </select>
+          </Row>
+        </Section>
+
+        <Section C={C} title="YOUR DESK (DATA)">
+          <div style={{ fontFamily: SANS, fontSize: 12.5, color: C.inkSoft, lineHeight: 1.55, marginBottom: 12 }}>This session lives in memory and clears on reload. Save it to a file and load it back — manual persistence until the backend takes over.</div>
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+            <button onClick={exportDesk} style={{ padding: "10px 16px", background: C.ink, color: C.sheet, border: "none", borderRadius: 9, fontFamily: SANS, fontSize: 13, fontWeight: 600, cursor: "pointer" }}>↓ Export desk (.json)</button>
+            <label style={{ padding: "10px 16px", background: C.sheet, color: C.ink, border: `1px solid ${C.rule}`, borderRadius: 9, fontFamily: SANS, fontSize: 13, cursor: "pointer" }}>
+              ↑ Import desk
+              <input type="file" accept="application/json,.json" onChange={importDesk} style={{ display: "none" }} />
+            </label>
+          </div>
+        </Section>
+
+        <Section C={C} title="SESSION">
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+            <button onClick={replayIntro} style={{ padding: "10px 16px", background: C.sheet, color: C.ink, border: `1px solid ${C.rule}`, borderRadius: 9, fontFamily: SANS, fontSize: 13, cursor: "pointer" }}>Replay intro</button>
+            <button onClick={() => setEnding(true)} style={{ padding: "10px 16px", background: C.sheet, color: C.ink, border: `1px solid ${C.rule}`, borderRadius: 9, fontFamily: SANS, fontSize: 13, cursor: "pointer" }}>Close the session</button>
+          </div>
+        </Section>
+
+        <div style={{ marginTop: 40, paddingTop: 20, borderTop: `1px solid ${C.rule}`, display: "flex", alignItems: "center", gap: 10 }}>
+          <Logo size={20} C={C} />
+          <div style={{ fontFamily: MONO, fontSize: 10.5, color: C.inkFaint, lineHeight: 1.6 }}>
+            QUILL v7 · agentic notes · ⌘K palette · ? shortcuts<br />Autopilot runs while this tab is open. Real persistence is the backend — that's the next build.
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function Palette({ C, SERIF, commands, onClose }) {
+  const [q, setQ] = useState("");
+  const [i, setI] = useState(0);
+  const inRef = useRef(null);
+  const listRef = useRef(null);
+  useEffect(() => { if (inRef.current) inRef.current.focus(); }, []);
+  const ql = q.trim().toLowerCase();
+  const items = ql ? commands.filter((c) => `${c.label} ${c.hint || ""}`.toLowerCase().includes(ql)) : commands;
+  useEffect(() => { setI(0); }, [q]);
+  useEffect(() => { const el = listRef.current?.children[i]; if (el) el.scrollIntoView({ block: "nearest" }); }, [i]);
+  const run = (c) => { if (!c) return; onClose(); c.run(); };
+  const onKey = (e) => {
+    if (e.key === "ArrowDown") { e.preventDefault(); setI((x) => Math.min(items.length - 1, x + 1)); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); setI((x) => Math.max(0, x - 1)); }
+    else if (e.key === "Enter") { e.preventDefault(); run(items[i]); }
+    else if (e.key === "Escape") { e.preventDefault(); onClose(); }
+  };
+  return (
+    <div onMouseDown={onClose} style={{ position: "absolute", inset: 0, zIndex: 70, background: "rgba(8,11,15,.5)", display: "flex", alignItems: "flex-start", justifyContent: "center", paddingTop: "12vh", animation: "fadein .15s ease" }}>
+      <div onMouseDown={(e) => e.stopPropagation()} style={{ width: "100%", maxWidth: 540, margin: "0 16px", background: C.sheet, border: `1px solid ${C.rule}`, borderRadius: 14, boxShadow: "0 30px 80px rgba(0,0,0,.45)", overflow: "hidden", animation: "popin .18s cubic-bezier(.2,.8,.2,1) both" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "13px 16px", borderBottom: `1px solid ${C.rule}` }}>
+          <span style={{ fontFamily: MONO, fontSize: 13, color: C.inkFaint }}>⌘K</span>
+          <input ref={inRef} value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={onKey} placeholder="Jump, run, switch, or change anything…" type="text" style={{ flex: 1, background: "transparent", border: "none", color: C.ink, fontFamily: SANS, fontSize: 15 }} />
+        </div>
+        <div ref={listRef} style={{ maxHeight: "52vh", overflowY: "auto", padding: 6 }}>
+          {items.length === 0 && <div style={{ padding: "18px 14px", fontFamily: SANS, fontSize: 13.5, color: C.inkFaint }}>No command matches “{q}”.</div>}
+          {items.map((c, idx) => {
+            const on = idx === i;
+            return (
+              <button key={c.id} onMouseEnter={() => setI(idx)} onClick={() => run(c)} style={{ width: "100%", display: "flex", alignItems: "center", gap: 12, textAlign: "left", padding: "10px 12px", background: on ? C.cobalt + "1A" : "transparent", border: `1px solid ${on ? C.cobalt + "55" : "transparent"}`, borderRadius: 9, cursor: "pointer", marginBottom: 2 }}>
+                <span style={{ width: 20, textAlign: "center", fontSize: 14, color: on ? C.cobalt : C.inkSoft, flexShrink: 0 }}>{c.icon}</span>
+                <span style={{ flex: 1, minWidth: 0 }}><span style={{ display: "block", fontFamily: SANS, fontSize: 13.5, color: C.ink, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{c.label}</span></span>
+                {c.hint && <span style={{ fontFamily: MONO, fontSize: 9.5, color: C.inkFaint, letterSpacing: "0.06em", flexShrink: 0 }}>{c.hint}</span>}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+const SHORTCUTS = [["⌘K / Ctrl K", "Open the command palette"], ["?", "Show this sheet"], ["Esc", "Close palette, menus, or popups"], ["↑ ↓ / Enter", "Move & pick in the palette"], ["Enter", "Send in Ask (Shift+Enter = newline)"]];
+function Shortcuts({ C, SERIF, onClose }) {
+  return (
+    <div onMouseDown={onClose} style={{ position: "absolute", inset: 0, zIndex: 65, background: "rgba(8,11,15,.7)", display: "flex", alignItems: "center", justifyContent: "center", animation: "fadein .2s ease", padding: 20 }}>
+      <div onMouseDown={(e) => e.stopPropagation()} style={{ width: "100%", maxWidth: 400, background: C.rail, border: `1px solid ${C.railLine}`, borderRadius: 16, padding: "26px 24px", boxShadow: "0 30px 80px rgba(0,0,0,.5)", animation: "popin .22s cubic-bezier(.2,.8,.2,1) both" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 18 }}>
+          <Logo size={26} C={C} />
+          <span style={{ fontFamily: SERIF, fontSize: 20, fontWeight: 600, color: "#F3F3EF" }}>Keyboard</span>
+          <button onClick={onClose} style={{ marginLeft: "auto", background: "none", border: "none", color: C.railMuted, fontSize: 18, cursor: "pointer" }}>✕</button>
+        </div>
+        {SHORTCUTS.map(([k, v]) => (
+          <div key={k} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 14, padding: "9px 0", borderBottom: `1px solid ${C.railLine}` }}>
+            <span style={{ fontFamily: SANS, fontSize: 13, color: C.railText }}>{v}</span>
+            <span style={{ fontFamily: MONO, fontSize: 11, color: C.railMuted, background: C.railRaise, borderRadius: 6, padding: "4px 9px", whiteSpace: "nowrap" }}>{k}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+
+/* ───────── API-driven app core ───────── */
+let _supabase = null; // set once by Root after the client is created
+const authedFetch = async (p, opts = {}) => {
+  let token = null;
+  if (_supabase) { try { const { data } = await _supabase.auth.getSession(); token = data.session?.access_token || null; } catch {} }
+  const res = await fetch(p, { ...opts, headers: { "content-type": "application/json", ...(opts.headers || {}), ...(token ? { authorization: "Bearer " + token } : {}) } });
+  if (res.status === 401 && _supabase) { try { await _supabase.auth.signOut(); } catch {} throw new Error("session expired"); }
+  return res;
+};
+const API = {
+  get: (p) => authedFetch(p).then((r) => r.json()),
+  send: (m, p, b) => authedFetch(p, { method: m, body: b ? JSON.stringify(b) : undefined }).then((r) => r.json()),
+};
+const EMPTY_NOTE = noteDefaults({ id: "", title: "" });
+const maxSerial = (ns) => ns.reduce((m, n) => Math.max(m, ...(n.runs || []).map((r) => r.serial || 0), 0), 0);
+const mergeUserFields = (local, srv) => !local ? srv : ({ ...srv, title: local.title, directive: local.directive, content: local.content, agentic: local.agentic, useWeb: local.useWeb, useContext: local.useContext, schedule: local.schedule, then: local.then, length: local.length });
+
+function Loader({ C, SERIF }) {
+  return (
+    <div style={{ height: "100vh", background: C.paper, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 16 }}>
+      <Logo size={56} C={C} animate />
+      <div style={{ fontFamily: SERIF, fontSize: 22, fontWeight: 600, color: C.ink }}>Quill</div>
+      <div style={{ fontFamily: "ui-monospace,Menlo,monospace", fontSize: 11, color: C.inkSoft, letterSpacing: "0.14em" }}>OPENING YOUR DESK…</div>
+    </div>
+  );
+}
+
+export default function Quill({ account = {} }) {
+  const [notes, setNotes] = useState([]);
+  const [settings, setSettings] = useState({ theme: "daylight", accent: "cobalt", serif: "iowan", fontSize: 17, newNoteAgentic: false, defaultSchedule: "manual", autopilot: false, clockSpeed: "real" });
+  const [loaded, setLoaded] = useState(false);
+  const [demo, setDemo] = useState(false);
+  const [selId, setSelId] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [narrow, setNarrow] = useState(false);
+  const [pane, setPane] = useState("write");
+  const [page, setPage] = useState("notes");
+  const [libOpen, setLibOpen] = useState(false);
+  const [splash, setSplash] = useState(true);
+  const [ending, setEnding] = useState(false);
+  const [palette, setPalette] = useState(false);
+  const [help, setHelp] = useState(false);
+  const [now, setNow] = useState(Date.now());
+  const [toasts, setToasts] = useState([]);
+  const [thread, setThread] = useState([]);
+  const [askBusy, setAskBusy] = useState(false);
+
+  const rootRef = useRef(null);
+  const notesRef = useRef(notes); notesRef.current = notes;
+  const threadRef = useRef(thread); threadRef.current = thread;
+  const speedRef = useRef(settings.clockSpeed); speedRef.current = settings.clockSpeed;
+  const pendingDelRef = useRef(new Set());
+  const lastSerialRef = useRef(0);
+  const settingsTimer = useRef(null);
+  const patchTimers = useRef({});
+
+  const C = buildC(settings.theme, settings.accent);
+  const SERIF = SERIFS[settings.serif].stack;
+  const speedLabel = (SPEEDS[settings.clockSpeed] || SPEEDS.real).label;
+  const sel = notes.find((n) => n.id === selId) || notes[0] || EMPTY_NOTE;
+  const agentCount = notes.filter((n) => n.agentic && n.directive.trim()).length;
+  const totalPunches = notes.reduce((a, n) => a + n.runs.filter((r) => r.status !== "pending").length, 0);
+
+  const addToast = (msg, action) => {
+    const id = `t${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    setToasts((t) => [...t, { id, msg, action }]);
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), action ? 5000 : 2400);
+  };
+
+  /* ── load + poll + clocks ── */
+  useEffect(() => {
+    (async () => {
+      try {
+        const s = await API.get("/api/state");
+        setNotes(s.notes); setSettings((x) => ({ ...x, ...s.settings })); setSelId(s.notes[0]?.id || ""); setDemo(!!s.demo);
+        lastSerialRef.current = maxSerial(s.notes);
+        if (s.demo) setTimeout(() => addToast("Demo mode — add ANTHROPIC_API_KEY in .env for real results"), 800);
+      } catch { addToast("Couldn't reach the server. Is it running?"); }
+      setLoaded(true);
+    })();
+  }, []);
+
+  const mergeServer = (fresh) => {
+    setNotes((local) => {
+      const by = Object.fromEntries(local.map((n) => [n.id, n]));
+      return fresh.filter((s) => !pendingDelRef.current.has(s.id)).map((s) => mergeUserFields(by[s.id], s));
+    });
+    const top = maxSerial(fresh);
+    if (top > lastSerialRef.current) {
+      const fresh_auto = fresh.flatMap((n) => n.runs || []).find((r) => r.auto && r.status === "done" && r.serial > lastSerialRef.current);
+      if (fresh_auto) addToast("An agent ran on autopilot");
+      lastSerialRef.current = top;
+    }
+  };
+
+  useEffect(() => {
+    if (!loaded) return;
+    const t = setInterval(async () => { try { const s = await API.get("/api/state"); mergeServer(s.notes); } catch {} }, 4000);
+    return () => clearInterval(t);
+  }, [loaded]);
+
+  useEffect(() => { const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t); }, []);
+
+  useLayoutEffect(() => {
+    const el = rootRef.current; if (!el) return;
+    const ro = new ResizeObserver(([e]) => setNarrow(e.contentRect.width < 880));
+    ro.observe(el); return () => ro.disconnect();
+  }, []);
+
+  /* persist settings (debounced) */
+  useEffect(() => {
+    if (!loaded) return;
+    clearTimeout(settingsTimer.current);
+    settingsTimer.current = setTimeout(() => { API.send("PATCH", "/api/settings", settings).catch(() => {}); }, 400);
+  }, [settings, loaded]);
+
+  /* keyboard */
+  useEffect(() => {
+    const onKey = (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); setPalette((p) => !p); return; }
+      if (e.key === "Escape") { if (palette) setPalette(false); else if (help) setHelp(false); else if (libOpen) setLibOpen(false); else if (ending) setEnding(false); else if (splash) setSplash(false); return; }
+      if (e.key === "?" && !e.metaKey && !e.ctrlKey) {
+        const tag = (e.target.tagName || "").toLowerCase();
+        if (tag === "input" || tag === "textarea" || tag === "select" || e.target.isContentEditable) return;
+        e.preventDefault(); setHelp(true);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [palette, help, libOpen, ending, splash]);
+
+  /* ── note mutations (optimistic local + API) ── */
+  const syncNote = (id) => {
+    clearTimeout(patchTimers.current[id]);
+    patchTimers.current[id] = setTimeout(() => {
+      const n = notesRef.current.find((x) => x.id === id); if (!n) return;
+      API.send("PATCH", "/api/notes/" + id, { title: n.title, directive: n.directive, content: n.content, agentic: n.agentic, useWeb: n.useWeb, useContext: n.useContext, schedule: n.schedule, then: n.then, length: n.length }).catch(() => {});
+    }, 450);
+  };
+  const patch = (id, fields) => {
+    setNotes((ns) => ns.map((n) => {
+      if (n.id !== id) return n;
+      const nn = { ...n, ...fields };
+      if ("agentic" in fields || "schedule" in fields) nn.nextDue = nn.agentic && SCHED_MS[nn.schedule] ? Date.now() + effMs(nn.schedule, speedRef.current) : null;
+      return nn;
+    }));
+    syncNote(id);
+  };
+  const setSchedule = (id, sch) => patch(id, { schedule: sch });
+  const toggleBrain = (id, val) => patch(id, { agentic: val });
+
+  async function runAgent(note) {
+    if (!note.agentic || !note.directive.trim()) return;
+    const tmp = "tmp" + Date.now();
+    setNotes((ns) => ns.map((n) => n.id === note.id ? { ...n, status: "working", runs: [{ id: tmp, serial: 0, at: "…", status: "pending" }, ...n.runs] } : n));
+    try {
+      const { note: srv } = await API.send("POST", "/api/notes/" + note.id + "/run");
+      if (srv) setNotes((ns) => ns.map((n) => n.id === srv.id ? mergeUserFields(n, srv) : n));
+    } catch { try { const s = await API.get("/api/state"); mergeServer(s.notes); } catch {} }
+    setTimeout(async () => { try { const s = await API.get("/api/state"); mergeServer(s.notes); } catch {} }, 1200);
+  }
+  async function runAllDue() {
+    setBusy(true);
+    try { const { count } = await API.send("POST", "/api/run-all"); addToast(count ? `Ran ${count} due note${count === 1 ? "" : "s"}` : "Nothing's due right now — try Demo speed or Run now."); const s = await API.get("/api/state"); mergeServer(s.notes); }
+    catch { addToast("Run failed — is the server up?"); }
+    setBusy(false);
+  }
+  async function askDesk(text) {
+    const q = (text || "").trim(); if (!q || askBusy) return;
+    const newThread = [...threadRef.current, { role: "user", content: q }];
+    setThread(newThread); setAskBusy(true);
+    try { const { reply } = await API.send("POST", "/api/ask", { messages: newThread }); setThread((t) => [...t, { role: "assistant", content: reply || "No answer came back." }]); }
+    catch { setThread((t) => [...t, { role: "assistant", content: "Couldn't reach the server. Check it's running and ask again." }]); }
+    setAskBusy(false);
+  }
+
+  async function newNoteWith(tid) {
+    try { const { note } = await API.send("POST", "/api/notes", { template: tid }); setNotes((ns) => [note, ...ns]); setSelId(note.id); }
+    catch { addToast("Couldn't create note."); }
+    setPage("notes"); setPane("write"); setLibOpen(false);
+  }
+  function openNote(id) { setSelId(id); setPage("notes"); setPane("write"); setLibOpen(false); }
+  async function dupNote(id) {
+    try { const { note } = await API.send("POST", "/api/notes/" + id + "/duplicate"); setNotes((ns) => { const i = ns.findIndex((x) => x.id === id); const out = ns.slice(); out.splice(i + 1, 0, note); return out; }); setSelId(note.id); addToast("Duplicated"); }
+    catch { addToast("Duplicate failed."); }
+  }
+  async function delNote(id) {
+    const victim = notes.find((n) => n.id === id);
+    const willEmpty = notes.length <= 1;
+    pendingDelRef.current.add(id);
+    setNotes((ns) => ns.filter((n) => n.id !== id));
+    if (id === selId) { const rest = notes.filter((n) => n.id !== id); setSelId(rest[0]?.id || ""); }
+    try { await API.send("DELETE", "/api/notes/" + id); } catch {}
+    pendingDelRef.current.delete(id);
+    if (willEmpty) { try { const { note } = await API.send("POST", "/api/notes", { template: "blank" }); setNotes([note]); setSelId(note.id); } catch {} }
+    addToast("Deleted", { label: "Undo", run: async () => { try { const { note } = await API.send("POST", "/api/notes", { note: victim }); setNotes((ns) => [note, ...ns]); setSelId(note.id); } catch {} } });
+  }
+  function downloadFile(name, text, type, msg) {
+    try { const blob = new Blob([text], { type }); const url = URL.createObjectURL(blob); const a = document.createElement("a"); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url); addToast(msg || "Saved"); }
+    catch { addToast("Download blocked — copy instead."); }
+  }
+  function exportNote(id) {
+    const n = notes.find((x) => x.id === id); if (!n) return;
+    let md = `# ${n.title || "Untitled"}\n\n`;
+    if (n.agentic && n.directive.trim()) md += `> Directive (${n.schedule}): ${n.directive.trim()}\n\n`;
+    md += `${n.content.trim() || "(empty)"}\n`;
+    const stamped = n.runs.filter((r) => r.status !== "pending");
+    if (stamped.length) { md += `\n---\n\n## Ledger\n\n`; stamped.forEach((r) => { md += `**#${pad(r.serial)} · ${r.ok ? "Stamped" : "Jammed"}${r.auto ? " · auto" : ""} · ${r.at}**\n\n${r.body}\n\n`; }); }
+    downloadFile(`${(n.title || "note").replace(/[^\w-]+/g, "_") || "note"}.md`, md, "text/markdown", "Exported .md");
+  }
+  function exportDesk() { downloadFile("quill-desk.json", JSON.stringify({ app: "quill", version: 7, exportedAt: new Date().toISOString(), settings, notes }, null, 2), "application/json", "Desk exported"); }
+  function importDesk(e) {
+    const file = e.target.files && e.target.files[0]; e.target.value = ""; if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const parsed = JSON.parse(String(reader.result));
+        if (!parsed || !Array.isArray(parsed.notes)) { addToast("That file isn't a Quill desk."); return; }
+        const s = await API.send("PUT", "/api/state", { notes: parsed.notes, settings: parsed.settings });
+        setNotes(s.notes); setSettings((x) => ({ ...x, ...s.settings })); setSelId(s.notes[0]?.id || ""); setPage("notes");
+        addToast(`Imported ${s.notes.length} note${s.notes.length === 1 ? "" : "s"}`);
+      } catch { addToast("Couldn't read that file."); }
+    };
+    reader.readAsText(file);
+  }
+  function replayIntro() { setSplash(true); setPage("notes"); }
+  const rebase = (speed) => setNotes((ns) => ns.map((n) => n.agentic && SCHED_MS[n.schedule] ? { ...n, nextDue: Date.now() + effMs(n.schedule, speed) } : n));
+  function setAutopilot(val) { setSettings((s) => ({ ...s, autopilot: val })); if (val) { rebase(settings.clockSpeed); addToast("Autopilot on — the server will run armed notes on their own"); } else addToast("Autopilot off"); }
+  function setClockSpeed(val) { setSettings((s) => ({ ...s, clockSpeed: val })); rebase(val); }
+
+  const commands = [
+    { id: "new", icon: "✍", label: "New blank note", hint: "create", run: () => newNoteWith("blank") },
+    { id: "t-brief", icon: "✦", label: "New: Morning Briefing", hint: "template", run: () => newNoteWith("briefing") },
+    { id: "t-digest", icon: "✦", label: "New: Daily Digest (chains agents)", hint: "template", run: () => newNoteWith("digest") },
+    { id: "go-notes", icon: "✎", label: "Go to Notes", hint: "page", run: () => setPage("notes") },
+    { id: "go-desk", icon: "▦", label: "Go to The Desk", hint: "page", run: () => setPage("desk") },
+    { id: "go-ledger", icon: "≣", label: "Go to Ledger", hint: "page", run: () => setPage("ledger") },
+    { id: "go-ask", icon: "❝", label: "Go to Ask your desk", hint: "page", run: () => setPage("ask") },
+    { id: "go-set", icon: "⚙", label: "Go to Settings", hint: "page", run: () => setPage("settings") },
+    { id: "ap", icon: "◉", label: settings.autopilot ? "Turn autopilot off" : "Turn autopilot on", hint: "autopilot", run: () => setAutopilot(!settings.autopilot) },
+    { id: "rad", icon: "▶", label: "Run all due notes", hint: "agents", run: () => runAllDue() },
+    ...(sel.agentic && sel.directive.trim() ? [{ id: "run-cur", icon: "⊡", label: `Run “${sel.title || "Untitled"}” now`, hint: "agent", run: () => runAgent(sel) }] : []),
+    { id: "exp-desk", icon: "↓", label: "Export desk (.json)", hint: "data", run: () => exportDesk() },
+    { id: "th-day", icon: "◐", label: "Theme: Daylight", hint: "desk", run: () => setSettings((s) => ({ ...s, theme: "daylight" })) },
+    { id: "th-desk", icon: "◐", label: "Theme: Desk Lamp", hint: "desk", run: () => setSettings((s) => ({ ...s, theme: "desk" })) },
+    { id: "th-night", icon: "◐", label: "Theme: Midnight", hint: "desk", run: () => setSettings((s) => ({ ...s, theme: "midnight" })) },
+    { id: "keys", icon: "⌨", label: "Keyboard shortcuts", hint: "help", run: () => setHelp(true) },
+    { id: "intro", icon: "✶", label: "Replay intro", hint: "session", run: () => replayIntro() },
+    { id: "end", icon: "⏻", label: "Close the session", hint: "session", run: () => setEnding(true) },
+    { id: "signout", icon: "⏏", label: account.email ? `Sign out (${account.email})` : "Sign out", hint: "account", run: () => account.signOut && account.signOut() },
+    ...notes.map((n) => ({ id: `jump-${n.id}`, icon: n.agentic ? "↻" : "•", label: `Open: ${n.title || "Untitled"}`, hint: n.agentic ? n.schedule : "note", run: () => openNote(n.id) })),
+  ];
+
+  if (!loaded) return <Loader C={C} SERIF={SERIF} />;
+
+  const libProps = { C, SERIF, notes, selId, openNote, newNoteWith, agentCount, runAllDue, busy, setEnding, page, setPage, narrow, autopilot: settings.autopilot, setAutopilot, speedLabel };
+  const renderMain = () => {
+    if (page === "desk") return <Desk C={C} SERIF={SERIF} notes={notes} openNote={openNote} runAgent={runAgent} runAllDue={runAllDue} busy={busy} now={now} autopilot={settings.autopilot} speedLabel={speedLabel} narrow={narrow} />;
+    if (page === "ledger") return <Ledger C={C} SERIF={SERIF} notes={notes} openNote={openNote} narrow={narrow} />;
+    if (page === "ask") return <Ask C={C} SERIF={SERIF} thread={thread} askBusy={askBusy} onSend={askDesk} narrow={narrow} />;
+    if (page === "settings") return (
+      <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0, flex: 1 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 12, padding: "12px 18px", background: C.lib, borderBottom: `1px solid ${C.rule}`, flexShrink: 0 }}>
+          <div style={{ width: 30, height: 30, borderRadius: "50%", background: C.cobalt, color: "#fff", display: "flex", alignItems: "center", justifyContent: "center", fontFamily: SERIF, fontSize: 15, fontWeight: 700 }}>{(account.email || "?").slice(0, 1).toUpperCase()}</div>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div style={{ fontFamily: MONO, fontSize: 9.5, color: C.inkSoft, letterSpacing: "0.12em" }}>SIGNED IN</div>
+            <div style={{ fontFamily: SANS, fontSize: 13.5, color: C.ink, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{account.email || "—"}</div>
+          </div>
+          <button onClick={() => account.signOut && account.signOut()} style={{ background: "transparent", border: `1px solid ${C.rule}`, color: C.inkSoft, borderRadius: 8, padding: "7px 14px", fontFamily: SANS, fontSize: 12.5, fontWeight: 600, cursor: "pointer" }}>Sign out</button>
+        </div>
+        <div style={{ flex: 1, minHeight: 0 }}><SettingsView C={C} SERIF={SERIF} settings={settings} setSettings={setSettings} setAutopilot={setAutopilot} setClockSpeed={setClockSpeed} replayIntro={replayIntro} setEnding={setEnding} exportDesk={exportDesk} importDesk={importDesk} narrow={narrow} /></div>
+      </div>
+    );
+    if (narrow) return pane === "write"
+      ? <Sheet C={C} SERIF={SERIF} sel={sel} patch={patch} narrow={narrow} dupNote={dupNote} delNote={delNote} exportNote={exportNote} fontSize={settings.fontSize} />
+      : <Rail C={C} SERIF={SERIF} sel={sel} notes={notes} patch={patch} runAgent={runAgent} setSchedule={setSchedule} toggleBrain={toggleBrain} now={now} narrow={narrow} />;
+    return (<><Sheet C={C} SERIF={SERIF} sel={sel} patch={patch} narrow={narrow} dupNote={dupNote} delNote={delNote} exportNote={exportNote} fontSize={settings.fontSize} /><Rail C={C} SERIF={SERIF} sel={sel} notes={notes} patch={patch} runAgent={runAgent} setSchedule={setSchedule} toggleBrain={toggleBrain} now={now} narrow={narrow} /></>);
+  };
+
+  return (
+    <div ref={rootRef} style={{ display: "flex", flexDirection: "column", height: "100vh", background: C.paper, fontFamily: SANS, overflow: "hidden", position: "relative" }}>
+      <style>{`
+        @keyframes ping { 75%,100% { transform: scale(2.4); opacity: 0; } }
+        @keyframes stampin { 0% { opacity:0; transform: scale(.95) translateY(-4px) rotate(-.6deg);} 55%{ transform: scale(1.012) rotate(.2deg);} 100% { opacity:1; transform:none;} }
+        @keyframes scan { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
+        @keyframes slidein { from { transform: translateX(-100%);} to { transform:none;} }
+        @keyframes nibIn { from{opacity:0; transform: scale(.55) translateY(8px);} to{opacity:1; transform:none;} }
+        @keyframes pulseDraw { to { stroke-dashoffset: 0; } }
+        @keyframes rise { from{opacity:0; transform: translateY(12px);} to{opacity:1; transform:none;} }
+        @keyframes fadein { from{opacity:0;} to{opacity:1;} }
+        @keyframes popin { from{opacity:0; transform: scale(.94);} to{opacity:1; transform:none;} }
+        @keyframes toastin { from{opacity:0; transform: translateY(10px);} to{opacity:1; transform:none;} }
+        * { box-sizing: border-box; }
+        body { margin: 0; }
+        *::-webkit-scrollbar { width: 9px; height: 9px; }
+        *::-webkit-scrollbar-thumb { background:${C.thumb}; border-radius: 9px; }
+        .rail-scope *::-webkit-scrollbar-thumb { background:${C.railThumb}; }
+        textarea, input, select { outline: none; }
+        textarea:focus, input[type=text]:focus { box-shadow: 0 0 0 2px ${C.cobalt}33; border-radius: 4px; }
+        button:focus-visible { outline: 2px solid ${C.cobalt}; outline-offset: 2px; }
+        @media (prefers-reduced-motion: reduce){ *{ animation: none !important; } }
+      `}</style>
+
+      {narrow && (
+        <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "9px 14px", background: C.lib, borderBottom: `1px solid ${C.rule}`, flexShrink: 0 }}>
+          <button onClick={() => setLibOpen(true)} style={{ background: "none", border: "none", cursor: "pointer", fontSize: 17, color: C.ink, padding: 4 }}>☰</button>
+          <Logo size={22} C={C} />
+          <span style={{ fontFamily: SERIF, fontSize: 18, fontWeight: 600, color: C.ink }}>Quill</span>
+          <button onClick={() => setPalette(true)} title="Command palette" style={{ marginLeft: 4, background: "transparent", border: `1px solid ${C.rule}`, color: C.inkSoft, borderRadius: 7, padding: "3px 7px", fontFamily: MONO, fontSize: 11, cursor: "pointer" }}>⌘K</button>
+          {page === "notes" ? (
+            <div style={{ marginLeft: "auto", display: "flex", background: C.paper, borderRadius: 8, padding: 3, gap: 2, border: `1px solid ${C.rule}` }}>
+              {["write", "agent"].map((p) => (<button key={p} onClick={() => setPane(p)} style={{ padding: "5px 14px", border: "none", borderRadius: 6, background: pane === p ? C.ink : "transparent", color: pane === p ? C.sheet : C.inkSoft, fontFamily: SANS, fontSize: 12.5, fontWeight: 600, cursor: "pointer", textTransform: "capitalize" }}>{p}</button>))}
+            </div>
+          ) : (<span style={{ marginLeft: "auto", fontFamily: MONO, fontSize: 11, color: C.inkSoft, letterSpacing: "0.14em", textTransform: "uppercase" }}>{page}</span>)}
+        </div>
+      )}
+
+      <div style={{ flex: 1, display: "flex", minHeight: 0, position: "relative" }}>
+        {narrow ? (<>
+          {libOpen && (<>
+            <div onClick={() => setLibOpen(false)} style={{ position: "absolute", inset: 0, zIndex: 25, background: "rgba(0,0,0,.4)" }} />
+            <div style={{ animation: "slidein .22s ease", height: "100%" }}><Library floating {...libProps} /></div>
+          </>)}
+          {renderMain()}
+        </>) : (<><Library {...libProps} />{renderMain()}</>)}
+      </div>
+
+      {toasts.length > 0 && (
+        <div style={{ position: "absolute", bottom: 22, left: 0, right: 0, zIndex: 75, display: "flex", flexDirection: "column", alignItems: "center", gap: 8, pointerEvents: "none" }}>
+          {toasts.map((t) => (
+            <div key={t.id} style={{ background: C.rail, color: C.railText, fontFamily: SANS, fontSize: 12.5, padding: "10px 14px 10px 16px", borderRadius: 10, border: `1px solid ${C.railLine}`, boxShadow: "0 12px 32px rgba(0,0,0,.35)", animation: "toastin .22s ease both", display: "flex", alignItems: "center", gap: 12, pointerEvents: "auto" }}>
+              <span style={{ display: "flex", alignItems: "center", gap: 9 }}><span style={{ width: 6, height: 6, borderRadius: "50%", background: C.cobalt }} />{t.msg}</span>
+              {t.action && <button onClick={() => { t.action.run(); setToasts((ts) => ts.filter((x) => x.id !== t.id)); }} style={{ background: "transparent", border: "none", color: C.cobalt, fontFamily: SANS, fontSize: 12.5, fontWeight: 700, cursor: "pointer" }}>{t.action.label}</button>}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {palette && <Palette C={C} SERIF={SERIF} commands={commands} onClose={() => setPalette(false)} />}
+      {help && <Shortcuts C={C} SERIF={SERIF} onClose={() => setHelp(false)} />}
+
+      {splash && (
+        <div style={{ position: "absolute", inset: 0, zIndex: 60, background: `radial-gradient(120% 90% at 50% 30%, #1b2230 0%, ${C.night} 70%)`, display: "flex", alignItems: "center", justifyContent: "center", animation: "fadein .3s ease" }}>
+          <button onClick={() => setSplash(false)} style={{ position: "absolute", top: 18, right: 20, background: "none", border: "none", color: C.railMuted, fontSize: 20, cursor: "pointer" }}>✕</button>
+          <div style={{ textAlign: "center", padding: 24, maxWidth: 380 }}>
+            <div style={{ display: "inline-block" }}><Logo size={88} C={C} nib="#EDEEEA" slit={C.night} pulse={C.cobalt} animate /></div>
+            <div style={{ fontFamily: SERIF, fontSize: 44, fontWeight: 600, color: "#F3F3EF", letterSpacing: "-0.02em", marginTop: 16, animation: "rise .5s ease both", animationDelay: ".55s" }}>Quill</div>
+            <div style={{ fontFamily: MONO, fontSize: 11, color: C.cobalt, letterSpacing: "0.32em", marginTop: 8, animation: "rise .5s ease both", animationDelay: ".7s" }}>AGENTIC NOTES{demo ? " · DEMO" : " · LIVE"}</div>
+            <div style={{ fontFamily: SANS, fontSize: 14.5, color: "#AEB6BF", lineHeight: 1.6, marginTop: 18, animation: "rise .5s ease both", animationDelay: ".85s" }}>Most notes just sit there. Yours get a job — and run themselves, even when this tab is closed.</div>
+            <button onClick={() => setSplash(false)} style={{ animation: "rise .5s ease both", animationDelay: "1.05s", marginTop: 24, padding: "12px 30px", background: C.cobalt, color: "#0A0E1C", border: "none", borderRadius: 10, fontFamily: SANS, fontSize: 14, fontWeight: 700, cursor: "pointer", boxShadow: `0 0 24px ${C.cobalt}55` }}>Start writing</button>
+            <div style={{ fontFamily: MONO, fontSize: 10, color: C.railMuted, marginTop: 16, letterSpacing: "0.08em", animation: "rise .5s ease both", animationDelay: "1.2s" }}>press ⌘K for everything · ? for shortcuts</div>
+          </div>
+        </div>
+      )}
+
+      {ending && (
+        <div style={{ position: "absolute", inset: 0, zIndex: 60, background: "rgba(8,11,15,.78)", display: "flex", alignItems: "center", justifyContent: "center", animation: "fadein .25s ease", padding: 20 }}>
+          <div style={{ width: "100%", maxWidth: 360, background: C.rail, border: `1px solid ${C.railLine}`, borderRadius: 16, padding: "30px 26px 26px", textAlign: "center", animation: "popin .3s cubic-bezier(.2,.8,.2,1) both", boxShadow: "0 30px 80px rgba(0,0,0,.5)" }}>
+            <Logo size={48} C={C} nib="#EDEEEA" slit={C.rail} pulse={C.cobalt} />
+            <div style={{ fontFamily: SERIF, fontSize: 24, fontWeight: 600, color: "#F3F3EF", marginTop: 14 }}>Session closed</div>
+            <div style={{ display: "flex", gap: 10, margin: "20px 0 6px" }}>
+              {[[totalPunches, "punches"], [agentCount, "agents armed"], [notes.length, "notes"]].map(([v, k]) => (
+                <div key={k} style={{ flex: 1, background: C.railRaise, borderRadius: 10, padding: "12px 6px" }}>
+                  <div style={{ fontFamily: SERIF, fontSize: 24, fontWeight: 600, color: C.railText }}>{v}</div>
+                  <div style={{ fontFamily: MONO, fontSize: 8.5, color: C.railMuted, letterSpacing: "0.1em", marginTop: 3 }}>{k.toUpperCase()}</div>
+                </div>
+              ))}
+            </div>
+            <div style={{ fontFamily: SANS, fontSize: 12.5, color: C.railMuted, lineHeight: 1.55, margin: "16px 0 20px" }}>Your desk is saved on the server and your agents keep running on their schedule. Close the tab — they don't stop.</div>
+            <button onClick={() => setEnding(false)} style={{ width: "100%", padding: "12px", background: C.cobalt, color: "#0A0E1C", border: "none", borderRadius: 10, fontFamily: SANS, fontSize: 13.5, fontWeight: 700, cursor: "pointer" }}>Keep writing</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ───────── auth gate ───────── */
+function Center({ children }) {
+  return <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", background: "radial-gradient(120% 90% at 50% 30%, #1b2230 0%, #0B0E12 70%)", padding: 22, fontFamily: SANS }}>{children}</div>;
+}
+
+function AuthScreen() {
+  const [mode, setMode] = useState("in"); // in | up
+  const [email, setEmail] = useState("");
+  const [pw, setPw] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const [sent, setSent] = useState(false);
+
+  async function submit() {
+    setErr(""); if (!email.trim() || pw.length < 6) { setErr("Enter an email and a password of at least 6 characters."); return; }
+    setBusy(true);
+    try {
+      if (mode === "up") {
+        const { data, error } = await _supabase.auth.signUp({ email: email.trim(), password: pw });
+        if (error) throw error;
+        if (!data.session) { setSent(true); } // email confirmation required
+      } else {
+        const { error } = await _supabase.auth.signInWithPassword({ email: email.trim(), password: pw });
+        if (error) throw error;
+      }
+    } catch (e) { setErr(e.message || "Something went wrong."); }
+    setBusy(false);
+  }
+
+  if (sent) return (
+    <Center><div style={{ width: "100%", maxWidth: 380, textAlign: "center", color: "#E7E9EC" }}>
+      <Logo size={64} C={buildC("midnight", "cobalt")} nib="#EDEEEA" slit="#0B0E12" pulse="#4F7DF9" animate />
+      <div style={{ fontFamily: SERIFS.iowan.stack, fontSize: 26, fontWeight: 600, marginTop: 14 }}>Check your inbox</div>
+      <div style={{ fontSize: 14, color: "#9AA3AD", lineHeight: 1.6, marginTop: 12 }}>We sent a verification link to <b style={{ color: "#E7E9EC" }}>{email}</b>. Click it to activate your desk, then come back and sign in.</div>
+      <button onClick={() => { setSent(false); setMode("in"); }} style={{ marginTop: 22, padding: "11px 22px", background: "transparent", color: "#4F7DF9", border: "1px solid #2A3340", borderRadius: 10, fontFamily: SANS, fontSize: 13.5, fontWeight: 600, cursor: "pointer" }}>Back to sign in</button>
+    </div></Center>
+  );
+
+  const field = { width: "100%", padding: "12px 14px", background: "#11151B", border: "1px solid #2A3340", borderRadius: 10, color: "#E7E9EC", fontFamily: SANS, fontSize: 14.5, marginTop: 10 };
+  return (
+    <Center><div style={{ width: "100%", maxWidth: 360 }}>
+      <div style={{ textAlign: "center", marginBottom: 22 }}>
+        <Logo size={60} C={buildC("midnight", "cobalt")} nib="#EDEEEA" slit="#0B0E12" pulse="#4F7DF9" animate />
+        <div style={{ fontFamily: SERIFS.iowan.stack, fontSize: 32, fontWeight: 600, color: "#F3F3EF", marginTop: 12 }}>Quill</div>
+        <div style={{ fontFamily: MONO, fontSize: 10.5, color: "#4F7DF9", letterSpacing: "0.3em", marginTop: 6 }}>AGENTIC NOTES</div>
+      </div>
+      <input type="email" placeholder="you@email.com" value={email} onChange={(e) => setEmail(e.target.value)} style={field} autoComplete="email" />
+      <input type="password" placeholder="password" value={pw} onChange={(e) => setPw(e.target.value)} onKeyDown={(e) => e.key === "Enter" && submit()} style={field} autoComplete={mode === "up" ? "new-password" : "current-password"} />
+      {err && <div style={{ color: "#E98", fontFamily: SANS, fontSize: 12.5, marginTop: 10 }}>{err}</div>}
+      <button onClick={submit} disabled={busy} style={{ width: "100%", marginTop: 16, padding: "13px", background: "#4F7DF9", color: "#0A0E1C", border: "none", borderRadius: 10, fontFamily: SANS, fontSize: 14.5, fontWeight: 700, cursor: busy ? "default" : "pointer", opacity: busy ? 0.7 : 1 }}>{busy ? "…" : mode === "up" ? "Create account" : "Sign in"}</button>
+      <div style={{ textAlign: "center", marginTop: 16, fontFamily: SANS, fontSize: 13, color: "#9AA3AD" }}>
+        {mode === "up" ? "Already have an account? " : "New here? "}
+        <button onClick={() => { setMode(mode === "up" ? "in" : "up"); setErr(""); }} style={{ background: "none", border: "none", color: "#4F7DF9", fontFamily: SANS, fontSize: 13, fontWeight: 700, cursor: "pointer" }}>{mode === "up" ? "Sign in" : "Create one"}</button>
+      </div>
+    </div></Center>
+  );
+}
+
+function ConfigMissing() {
+  return (
+    <Center><div style={{ maxWidth: 420, color: "#E7E9EC", textAlign: "center" }}>
+      <div style={{ fontFamily: SERIFS.iowan.stack, fontSize: 24, fontWeight: 600 }}>Almost there</div>
+      <div style={{ fontFamily: SANS, fontSize: 14, color: "#9AA3AD", lineHeight: 1.6, marginTop: 12 }}>
+        Supabase isn't configured yet. Set <code style={{ color: "#4F7DF9" }}>SUPABASE_URL</code> and <code style={{ color: "#4F7DF9" }}>SUPABASE_ANON_KEY</code> in your environment, run the SQL in <b>schema.sql</b>, and restart. See <b>SETUP.md</b>.
+      </div>
+    </div></Center>
+  );
+}
+
+function Root() {
+  const [session, setSession] = useState(undefined);
+  const cfg = (typeof window !== "undefined" && window.__QUILL) || {};
+  const missing = !cfg.supabaseUrl || !cfg.supabaseAnonKey || String(cfg.supabaseUrl).includes("__SUPABASE");
+  useEffect(() => {
+    if (missing) { setSession(null); return; }
+    _supabase = createClient(cfg.supabaseUrl, cfg.supabaseAnonKey, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true } });
+    _supabase.auth.getSession().then(({ data }) => setSession(data.session ?? null));
+    const { data: sub } = _supabase.auth.onAuthStateChange((_e, s) => setSession(s ?? null));
+    return () => sub.subscription.unsubscribe();
+  }, []);
+  if (session === undefined) return <Loader C={buildC("midnight", "cobalt")} SERIF={SERIFS.iowan.stack} />;
+  if (missing) return <ConfigMissing />;
+  if (!session) return <AuthScreen />;
+  const account = { email: session.user?.email || "", signOut: () => _supabase.auth.signOut() };
+  return <Quill account={account} />;
+}
+
+import { createRoot } from "react-dom/client";
+const _root = document.getElementById("root");
+if (_root) createRoot(_root).render(React.createElement(Root));
